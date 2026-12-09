@@ -1,0 +1,109 @@
+# ROADMAP.md – 6M
+
+**Verze:** 0.4 · **Datum:** 9. 12. 2026
+Jedno pořadí pro jádro i bezpečnost. Každý milník má výstup, **bezpečnostní bránu** a akceptaci. Milník je hotový, až splní všechno.
+
+## Pořadí
+
+### M0 – Základ a bezpečnostní základna
+- Rust workspace, config, logging, tracing, metriky, CI (fmt, clippy, test, `cargo deny`, `cargo audit`).
+- Model hrozeb v1 (`SECURITY.md` §1 upřesnit), politika prototypu.
+- **ADR-001 Transport:** krátký spike (latence, B/s, ztráty) a rozhodnutí. Za rozhraním `Transport`.
+- `sixm-proto`: rámování zpráv, maximální velikosti, bounded dekódování, verze protokolu.
+- **Prostředí agenta (`TOOLING.md`):** `CLAUDE.md` s `@AGENTS.md`, `.claude/settings.json` (deny pravidla + hook `cargo fmt`), skills `milestone-task` a `adr`.
+- **Brána:** žádný panic na cizím vstupu, server výchozně jen na loopbacku, ADR zapsáno, prostředí agenta nastaveno.
+
+### M1 – Tick loop, entity, session
+- Tick loop (konfigurovatelný rate), entity registry s `index + generation`, jednoduchý world state.
+- Session objekt, omezené vstupní fronty per klient, centrální validační vrstva (zatím pár zpráv).
+- **Brána:** fronty omezené a otestované, neznámá zpráva se odmítne.
+- **Akceptace:** tick time (průměr, p95, p99) a dodržení rozpočtu se měří.
+
+### M2 – Transport a handshake
+- Verzovaný handshake mezi dvěma testovacími klienty. Autentizace jen testovacím tokenem za `dev-insecure`.
+- Pořadí zpráv, replay ochrana, limity spojení, idle timeouty.
+- **Brána:** fuzz dekodéru běží v CI; testy malformovaných, neúplných a obřích paketů; reconnect a timeout.
+
+### M3 – Snapshot replikace a interpolace
+- Snapshot zprávy, klientský interpolation buffer, ack snapshotů.
+- **Akceptace:** vzdálené entity se zobrazují plynule při ztrátě a jitteru (simulované).
+
+### S1 – Spike: game adapter (paralelně, časově omezený)
+- Zjistit, co lze u LarpCity/Darner číst, řídit a ověřit. Výstup: tabulka schopností `supported` / `experimental` / `unavailable`.
+- **Rozhodnutí po spiku:** pokud server nemůže vlastnit klíčový stav, upravit architekturu **teď**, ne po M7.
+
+### M4 – Prediction a reconciliation
+- Vstupy s `input_seq`, predikce lokálního pohybu, reconciliation, vyhlazení korekcí.
+- Serverová validace pohybu (preferovaně simulace z inputu).
+- **Akceptace:** lokální pohyb reaguje okamžitě, korekce neškubou.
+
+### M5 – AOI a delta snapshoty
+- Spatial grid, byte budget na klienta, prioritní replikace, delty proti ack, kvantizace.
+- **Akceptace:** klient dostává jen relevantní entity a jen změny; B/s na klienta v rozpočtu.
+
+### M6 – NPC jako server-owned entity
+- Několik stavů, adaptivní frekvence podle vzdálenosti a aktivity.
+- **Akceptace:** CPU/tick roste přijatelně s počtem NPC.
+
+### M7 – Zátěž a odolnost
+- `sixm-sim`: 2/10/32/64 simulovaných klientů, simulace ztrát, jitteru, přetížení, soak test.
+- **Brána:** p99 tick time a B/s v rozpočtu, přetížení neshodí server, benchmarky v CI nebo reprodukovatelně spustitelné.
+- **Po M7 revidovat všechna 🧪 čísla v `ARCHITECTURE.md`.**
+
+### M8 – Autentizace, role, perzistence, lag compensation
+- Reálná autentizace a session tokeny (poskytovatel identity dle rozhodnutí), role na serveru, odstranění `dev-insecure`.
+- Perzistence, atomické transakce, idempotence. Bezpečnostní logování a skórování chování.
+- Lag compensation (okno max. 250 ms 🧪) před jakýmkoli combatem.
+- **Brána P1:** všechny P1 položky v `SECURITY.md` hotové a otestované → možný veřejný test.
+
+### M9 – Až potom
+Herní adaptér (dle S1), resources a sandbox (P2), admin panel (RBAC, MFA, audit log), podepsané aktualizace, server directory, experiment s vozidly. **Nezačínat před stabilním jádrem a splněnými P1.**
+
+## Skills, subagenti a model podle milníku (detail v `TOOLING.md`)
+| Milník | Zavést | Model |
+|---|---|---|
+| M0 | `CLAUDE.md`, `settings.json`, skills `milestone-task`, `adr` | rutina nižší; **ADR-001 a protokol nejsilnější** |
+| M1 | skills `new-message`, `security-review`, `bench-report`; subagenti `security-reviewer`, `log-summarizer` | implementace střední; **security review nejsilnější**; shrnutí výstupů nižší |
+| M2 | skill `fuzz-run` | střední |
+| S1 | skill `adapter-spike` | střední |
+| M3–M7 | stávající sada, bez nových skills | implementace střední, benchmarky a shrnutí nižší, **změny protokolu a optimalizace úzkých míst nejsilnější** |
+| M8 | beze změny | **lag compensation, autentizace a transakce nejsilnější** |
+| M9 | `sandbox-review`, `admin-rbac-check` | **nejsilnější** |
+
+**Pravidlo výběru modelu:** na lehké a mechanické věci (formátování, drobné opravy, boilerplate, shrnutí výstupů a logů, STATUS/TODO, prohledávání) stačí **nižší model**. Přejít výš, až při dvou neúspěších nebo u bezpečnosti, protokolu a architektury.
+
+## Akceptační testy
+| Oblast | Ověření |
+|---|---|
+| Tick time | průměr, p95, p99, dodržení rozpočtu |
+| Síť | B/s na klienta, velikost paketů, jitter, packet loss |
+| Replikace | klient dostává jen relevantní entity a delty |
+| Predikce | okamžitá odezva, korekce neškubou |
+| Odolnost | reconnect, timeout, neplatné zprávy, přetížení |
+| Škálování | benchmarky 2/10/32/64 klientů |
+| Bezpečnost | fuzz dekodéru, malformované/obří pakety, replay, rate limity, oprávnění (od M2, plně do M8) |
+
+## 🎯 Aktuální úloha pro agenta: Úloha 1 (M0 + M1 + M2 + M3, tenký řez)
+Předpoklad: složka `.claude/`, `CLAUDE.md`, `STATUS.md` a `TODO.md` jsou už v kořeni repozitáře (balíček vedle dokumentů, viz `TOOLING.md`).
+
+Postav server-core prototyp **bez herní integrace**:
+0. **Rozhodnutí před kódem** (samostatný task, nejsilnější model, skill `adr`): ADR-001 Transport (krátký spike: latence, B/s, ztráty) a ADR-002 Formát serializace. Zapsat do `ROADMAP › Rozhodnutí`. Kroky 1+ začínají až po nich, jinak by si agent transport vybral sám.
+1. Rust workspace, CI, metriky, rámování zpráv s limity (`sixm-proto`).
+2. Server tick loop, entity registry, centrální validační vrstva.
+3. Dva a více simulovaných klientů, verzovaný handshake (test token za `dev-insecure`).
+4. Snapshot zprávy a klientský interpolation buffer.
+5. Metriky tick time (průměr, p95, p99) a bytes/sec.
+6. **Test:** změna pozice se replikuje jen klientům v definované oblasti zájmu (stačí poloměr, grid přijde v M5).
+7. **Bezpečnostní testy:** chybný, neúplný a příliš velký paket neshodí server; fuzz target dekodéru existuje.
+
+Zatím **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
+
+## Rozhodnutí
+| Téma | Stav |
+|---|---|
+| ADR-001 Transport | doporučení: QUIC (datagramy + streamy), uzavřít spikem v M0 |
+| Poskytovatel identity (vlastní účty / Steam / Discord / jiný) | **otevřené**, uzavřít před M8 |
+| ADR-002 Formát serializace zpráv (vlastní bit-packing / existující knihovna s limity) | **otevřené**, uzavřít v M0 (Úloha 1, krok 0) |
+| Schopnosti LarpCity/Darner | **neznámé**, zjistí S1 |
+| Cílové tick rate, počet hráčů, limity | hypotézy v `ARCHITECTURE.md` §1, ověří M7 |
+| Názvy modelů a podpora `model:` ve skillech | ověřit v aktuálním Claude Code v M0 |

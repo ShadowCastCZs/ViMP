@@ -1,0 +1,24 @@
+{
+  "model": "sonnet",
+  "permissions": {
+    "deny": [
+      "Read(./target/**)",
+      "Read(./Cargo.lock)",
+      "Read(./fuzz/corpus/**)",
+      "Read(./fuzz/artifacts/**)",
+      "Read(./**/*.pcap)",
+      "Read(./bench-results/**)",
+      "Read(./.env*)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          { "type": "command", "command": "cargo fmt --quiet 2>/dev/null || true" }
+        ]
+      }
+    ]
+  }
+}

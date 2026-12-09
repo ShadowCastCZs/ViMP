@@ -260,6 +260,11 @@ impl RawConnection {
     }
 
     /// Closes the connection gracefully.
+    /// Current RTT estimate of the QUIC path (measurement only).
+    pub fn rtt(&self) -> Duration {
+        self.connection.stats().path.rtt
+    }
+
     pub async fn close(self) {
         self.connection.close(VarInt::from_u32(0), b"bye");
         let _ = tokio::time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;

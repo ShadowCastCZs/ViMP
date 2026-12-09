@@ -3,9 +3,13 @@
 //! ```text
 //! sixm-sim devcert [DIR]          write DIR/cert.pem and DIR/key.pem (default dev-certs)
 //! sixm-sim clients N [ADDR]       connect N simulated clients (default 127.0.0.1:7777)
+//! sixm-sim proxy LISTEN UPSTREAM  UDP proxy with SIXM_LOSS_PCT, SIXM_DELAY_MS,
+//!                                 SIXM_JITTER_MS per direction (ADR-0001 spike)
 //! ```
 //! `clients` reads `SIXM_CERT` (default dev-certs/cert.pem) and
 //! `SIXM_DEV_TOKEN` (the test token the server was started with).
+
+mod proxy;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,7 +24,11 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("devcert") => devcert(args.get(1).map_or("dev-certs", String::as_str)),
         Some("clients") => clients(args.get(1), args.get(2)),
-        _ => Err("usage: sixm-sim devcert [DIR] | sixm-sim clients N [ADDR]".to_owned()),
+        Some("proxy") => proxy_cmd(args.get(1), args.get(2)),
+        _ => Err(
+            "usage: sixm-sim devcert [DIR] | sixm-sim clients N [ADDR] | sixm-sim proxy LISTEN UPSTREAM"
+                .to_owned(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -29,6 +37,23 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn proxy_cmd(listen: Option<&String>, upstream: Option<&String>) -> Result<(), String> {
+    let listen = listen
+        .ok_or("missing LISTEN")?
+        .parse()
+        .map_err(|_| "invalid LISTEN")?;
+    let upstream = upstream
+        .ok_or("missing UPSTREAM")?
+        .parse()
+        .map_err(|_| "invalid UPSTREAM")?;
+    let imp = proxy::Impairment::from_env()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(proxy::run(listen, upstream, imp))
 }
 
 /// Self-signed certificate for `localhost` / 127.0.0.1 / ::1.
@@ -133,47 +158,181 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
                 .unwrap_or(3)
                 .clamp(1, 600),
         );
+        let t0 = Instant::now();
         let mut receivers = Vec::with_capacity(connections.len());
         for mut conn in connections {
             receivers.push(tokio::spawn(async move {
-                let start = Instant::now();
-                let (mut count, mut bytes, mut rejected) = (0u64, 0u64, 0u64);
-                while start.elapsed() < window {
+                let tick_rate = conn.welcome.tick_rate_hz;
+                let mut trace = ClientTrace::default();
+                let mut rejected = 0u64;
+                while t0.elapsed() < window {
                     match conn.raw.recv_snapshot(&mut rejected).await {
-                        Ok((_, len)) => {
-                            count = count.saturating_add(1);
-                            bytes = bytes.saturating_add(len as u64);
+                        Ok((snap, len)) => {
+                            trace.bytes = trace.bytes.saturating_add(len as u64);
+                            trace.arrivals.push(Arrival {
+                                at: t0.elapsed(),
+                                tick: snap.server_tick,
+                                part_count: snap.part_count,
+                            });
                         }
                         Err(_) => break,
                     }
                 }
+                trace.rejected = rejected;
+                trace.rtt = conn.raw.rtt();
+                trace.tick_rate = tick_rate;
                 conn.raw.close().await;
-                (count, bytes, rejected)
+                trace
             }));
         }
-        let (mut total_count, mut total_bytes, mut total_rejected) = (0u64, 0u64, 0u64);
-        let mut per_client_bps = Vec::with_capacity(receivers.len());
+        let mut traces = Vec::with_capacity(receivers.len());
         for r in receivers {
-            if let Ok((c, b, rej)) = r.await {
-                total_count = total_count.saturating_add(c);
-                total_bytes = total_bytes.saturating_add(b);
-                total_rejected = total_rejected.saturating_add(rej);
-                per_client_bps.push(b / window.as_secs().max(1));
+            if let Ok(t) = r.await {
+                traces.push(t);
             }
         }
-        per_client_bps.sort_unstable();
-        let secs = window.as_secs().max(1);
-        let n = (per_client_bps.len() as u64).max(1);
-        println!(
-            "snapshots over {secs} s: {} datagrams/s per client, payload B/s per client avg {} / max {}, rejected {total_rejected}",
-            total_count / secs / n,
-            total_bytes / secs / n,
-            per_client_bps.last().copied().unwrap_or_default()
-        );
+        report(&traces, window);
         if failures == 0 {
             Ok(())
         } else {
             Err(format!("{failures} clients failed"))
         }
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Arrival {
+    at: Duration,
+    tick: u64,
+    part_count: u8,
+}
+
+#[derive(Debug, Default)]
+struct ClientTrace {
+    arrivals: Vec<Arrival>,
+    bytes: u64,
+    rejected: u64,
+    rtt: Duration,
+    tick_rate: u16,
+}
+
+/// Nearest-rank percentile of an unsorted list.
+fn pct<T: Copy + PartialOrd>(values: &mut [T], p: usize) -> Option<T> {
+    values.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let rank = values.len().saturating_mul(p).div_ceil(100).max(1);
+    values.get(rank.saturating_sub(1)).copied()
+}
+
+/// Delivery, gaps, RTT and interpolation holds over all clients
+/// (ADR-0001 › Ověření).
+#[allow(clippy::cast_precision_loss)]
+fn report(traces: &[ClientTrace], window: Duration) {
+    let secs = window.as_secs_f64().max(1e-3);
+    let n = traces.len().max(1) as f64;
+    let (mut expected, mut received, mut bytes, mut rejected) = (0u64, 0u64, 0u64, 0u64);
+    let mut gaps_ms: Vec<f64> = Vec::new();
+    let mut rtts: Vec<Duration> = traces.iter().map(|t| t.rtt).collect();
+    for t in traces {
+        bytes = bytes.saturating_add(t.bytes);
+        rejected = rejected.saturating_add(t.rejected);
+        received = received.saturating_add(t.arrivals.len() as u64);
+        let (Some(first), Some(last)) = (
+            t.arrivals.iter().map(|a| a.tick).min(),
+            t.arrivals.iter().map(|a| a.tick).max(),
+        ) else {
+            continue;
+        };
+        let parts = t.arrivals.last().map_or(1, |a| u64::from(a.part_count));
+        expected = expected.saturating_add((last - first + 1).saturating_mul(parts));
+        // Gaps between arrivals of new (higher) ticks.
+        let mut newest = None;
+        let mut last_at: Option<Duration> = None;
+        for a in &t.arrivals {
+            if newest.is_some_and(|tick: u64| a.tick <= tick) {
+                continue;
+            }
+            if let Some(prev) = last_at {
+                gaps_ms.push((a.at - prev).as_secs_f64() * 1000.0);
+            }
+            newest = Some(a.tick);
+            last_at = Some(a.at);
+        }
+    }
+    let delivery = if expected == 0 {
+        0.0
+    } else {
+        received as f64 * 100.0 / expected as f64
+    };
+    println!(
+        "datagrams: delivered {delivery:.2} % ({received}/{expected}), payload {:.0} B/s per client, rejected {rejected}",
+        bytes as f64 / secs / n
+    );
+    let (g50, g99) = (
+        pct(&mut gaps_ms, 50).unwrap_or(0.0),
+        pct(&mut gaps_ms, 99).unwrap_or(0.0),
+    );
+    let gmax = gaps_ms.last().copied().unwrap_or(0.0);
+    println!("new-tick gaps: p50 {g50:.1} ms, p99 {g99:.1} ms, max {gmax:.1} ms");
+    let mut rtt = |p| pct(&mut rtts, p).unwrap_or_default().as_secs_f64() * 1000.0;
+    println!(
+        "RTT (client, QUIC estimate): p50 {:.2} ms, p99 {:.2} ms",
+        rtt(50),
+        rtt(99)
+    );
+    let holds: Vec<String> = [2.0, 3.0, 4.0, 5.0]
+        .iter()
+        .map(|&d| format!("{d} ticks {:.2} %", hold_fraction(traces, d) * 100.0))
+        .collect();
+    println!(
+        "interpolation holds (render past newest snapshot): {}",
+        holds.join(", ")
+    );
+}
+
+/// Replays each client's real arrivals through the client `Interpolator`
+/// at 120 fps (after a 1 s warm-up) and returns the share of frames where
+/// the render tick was past the newest snapshot (entity held still).
+#[allow(clippy::cast_precision_loss)]
+fn hold_fraction(traces: &[ClientTrace], delay_ticks: f64) -> f64 {
+    use sixm_client::interp::Interpolator;
+    use sixm_proto::{BoundedVec, Snapshot};
+    let (mut frames, mut holds) = (0u64, 0u64);
+    for t in traces {
+        let Some(end) = t.arrivals.last().map(|a| a.at) else {
+            continue;
+        };
+        let mut interp = Interpolator::new(t.tick_rate, delay_ticks, 64);
+        let mut ai = 0;
+        let mut now = Duration::ZERO;
+        while now <= end {
+            while let Some(a) = t.arrivals.get(ai) {
+                if a.at > now {
+                    break;
+                }
+                let snap = Snapshot {
+                    server_tick: a.tick,
+                    part: 0,
+                    part_count: 1,
+                    entities: BoundedVec::default(),
+                };
+                interp.on_snapshot(&snap, a.at);
+                ai += 1;
+            }
+            if now >= Duration::from_secs(1)
+                && let (Some(render), Some(latest)) =
+                    (interp.render_tick(now), interp.buffer().latest_tick())
+            {
+                frames += 1;
+                if render > latest as f64 {
+                    holds += 1;
+                }
+            }
+            now += Duration::from_micros(8_333);
+        }
+    }
+    if frames == 0 {
+        0.0
+    } else {
+        holds as f64 / frames as f64
+    }
 }

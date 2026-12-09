@@ -12,7 +12,8 @@
 - **Testy:** 114 s `--all-features`
 - **Rozděláno:** –
 - **Blokátory:** –
-- **Další krok:** spike transportu (ADR-0001 › Ověření), pak další úloha z ROADMAP (M1–M3 zbytek / P1 bezpečnost)
+- **Spike transportu (ADR-0001):** `sixm-sim proxy` (ztráta, zpoždění, jitter) + měření na klientovi; QUIC potvrzen: doručení 99/95/80 % při ztrátě 1/5/20 %, interpolace 4 ticky ≤ 0,04 % zastavení do 5 %, režie ~20–40 B/datagram, paměť stabilní 13 MB; při 20 % ztrátě 1–3 z 64 nedokončí handshake do 5 s. Podrobně v ADR-0001 › Výsledek spiku
+- **Další krok:** další úloha z ROADMAP (P1 bezpečnost / M1–M3)
 - **Benchmark AOI (profil `perf`, loopback, 64 klientů, poloměr 150 m, entity se pohybují):**
   | Rozmístění | tick p95 / p99 | down UDP na klienta průměr / max | z toho data |
   |---|---|---|---|

@@ -44,7 +44,7 @@ Synchronizovat hráče a entity s nízkou latencí, omezeným provozem a předv�
 - **Server-authoritative:** zdraví, inventář, výsledky interakcí, potvrzený stav entit, ekonomika.
 - **Vstupy s číslem sekvence:** klient posílá vstupní příkazy s `input_seq`. Snapshot nese `last_processed_input`, podle něj klient provede reconciliation.
 - **Client-side prediction:** lokální hráč reaguje okamžitě. Server potvrdí nebo koriguje. Korekce se vyhlazuje, aby neškubala. Pro dobré predikce musí klient a server sdílet stejný pohybový kód.
-- **Interpolace:** vzdálené entity se zobrazují z bufferu snapshotů se zpožděním ≈ 2 snapshot intervaly 🧪. Extrapolace jen omezeně.
+- **Interpolace:** vzdálené entity se zobrazují z bufferu snapshotů se zpožděním 4 snapshot intervaly (≈ 133 ms při 30 Hz; simulace i spike ADR-0001: ≤ 0,04 % zastavení do 5 % ztráty, 0,7 % při 20 %) 🧪 do M7. Extrapolace jen omezeně.
 - **Čas:** všechny zprávy nesou číslo ticku. Klient odhaduje serverový tick z RTT.
 - **Entity ID:** `index + generation`, aby nešlo omylem (nebo úmyslně) adresovat znovu použité ID.
 - **Interest management (AOI):** spatial grid. Klient dostává jen relevantní okolí, interakce a skupiny. AOI je zároveň ochrana proti ESP/wallhackům: klient nikdy nedostane to, co nemá vidět.

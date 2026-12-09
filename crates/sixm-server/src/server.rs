@@ -1,0 +1,269 @@
+//! Authoritative server state and the simulation tick (ARCHITECTURE.md §3).
+//!
+//! The network layer (krok 3) calls [`Server::connect`], [`Server::receive`]
+//! and [`Server::close`]; the tick thread calls [`Server::tick`] at the
+//! configured rate. Client bytes reach the world only through
+//! [`crate::validation::validate`].
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use sixm_proto::Channel;
+
+use crate::config::ServerConfig;
+use crate::entity::{EntityId, EntityRegistry};
+use crate::metrics::{LatencySummary, LatencyWindow};
+use crate::session::{Command, DisconnectReason, Session, SessionId, SessionLimits, SessionState};
+use crate::validation::{Rejection, validate};
+
+/// Upper bound on live entities. 🧪
+pub const DEFAULT_MAX_ENTITIES: u32 = 4096;
+/// Tick-time samples kept for percentiles (≈ 10 s at 30 Hz).
+pub const TICK_WINDOW: usize = 300;
+
+/// Server-owned entity state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entity {
+    pub owner: Option<SessionId>,
+    pub position: [f32; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectError {
+    ServerFull,
+    TooManyPendingHandshakes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveOutcome {
+    Accepted,
+    Rejected(Rejection),
+    UnknownSession,
+}
+
+/// Result of one tick, for the network layer and metrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickReport {
+    pub tick: u64,
+    pub duration: Duration,
+    pub over_budget: bool,
+    pub disconnected: Vec<(SessionId, DisconnectReason)>,
+}
+
+#[derive(Debug)]
+pub struct Server {
+    cfg: ServerConfig,
+    limits: SessionLimits,
+    world: EntityRegistry<Entity>,
+    sessions: BTreeMap<SessionId, Session>,
+    next_session: u64,
+    tick: u64,
+    tick_times: LatencyWindow,
+    overruns: u64,
+    rejections: u64,
+}
+
+impl Server {
+    pub fn new(cfg: ServerConfig, limits: SessionLimits, max_entities: u32) -> Self {
+        Self {
+            cfg,
+            limits,
+            world: EntityRegistry::with_capacity(max_entities),
+            sessions: BTreeMap::new(),
+            next_session: 1,
+            tick: 0,
+            tick_times: LatencyWindow::new(TICK_WINDOW),
+            overruns: 0,
+            rejections: 0,
+        }
+    }
+
+    /// Tick period derived from the configured rate.
+    pub fn tick_period(&self) -> Duration {
+        let hz = u64::from(self.cfg.tick_rate_hz.max(1));
+        Duration::from_nanos(1_000_000_000 / hz)
+    }
+
+    /// Registers a new connection. Fails when `max_clients` are connected or
+    /// `max_pending_handshakes` sessions have not completed the handshake.
+    pub fn connect(&mut self, now: Instant) -> Result<SessionId, ConnectError> {
+        if self.sessions.len() >= usize::from(self.cfg.max_clients) {
+            return Err(ConnectError::ServerFull);
+        }
+        let pending = self
+            .sessions
+            .values()
+            .filter(|s| s.state != SessionState::Active)
+            .count();
+        if pending >= self.limits.max_pending_handshakes {
+            return Err(ConnectError::TooManyPendingHandshakes);
+        }
+        let id = SessionId(self.next_session);
+        // Ids are never reused; refuse rather than wrap or saturate.
+        self.next_session = self
+            .next_session
+            .checked_add(1)
+            .ok_or(ConnectError::ServerFull)?;
+        self.sessions
+            .insert(id, Session::new(id, &self.limits, now));
+        Ok(id)
+    }
+
+    /// Passes received bytes through the validation layer into the session
+    /// inbox. Never blocks and never touches the world directly.
+    pub fn receive(
+        &mut self,
+        id: SessionId,
+        channel: Channel,
+        bytes: &[u8],
+        now: Instant,
+    ) -> ReceiveOutcome {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return ReceiveOutcome::UnknownSession;
+        };
+        let result = validate(session, channel, bytes, now)
+            .and_then(|cmd| session.inbox.push(cmd).map_err(|_| Rejection::InboxFull));
+        match result {
+            Ok(()) => ReceiveOutcome::Accepted,
+            Err(rejection) => {
+                if rejection != Rejection::SessionClosing {
+                    self.rejections = self.rejections.saturating_add(1);
+                    session.violations = session.violations.saturating_add(1);
+                    tracing::debug!(session = %id, ?rejection, "message rejected");
+                    if let Some(reason) = rejection.fatal_reason() {
+                        session.disconnect(reason);
+                    } else if session.violations > self.limits.max_violations {
+                        session.disconnect(DisconnectReason::TooManyViolations);
+                    }
+                }
+                ReceiveOutcome::Rejected(rejection)
+            }
+        }
+    }
+
+    /// The client closed the connection.
+    pub fn close(&mut self, id: SessionId) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.disconnect(DisconnectReason::ClientClosed);
+        }
+    }
+
+    /// Runs one simulation step at the current time.
+    pub fn tick(&mut self) -> TickReport {
+        self.tick_at(Instant::now())
+    }
+
+    /// Runs one simulation step with `now` as the simulation clock (handshake
+    /// timeouts) and records its real duration.
+    pub fn tick_at(&mut self, now: Instant) -> TickReport {
+        let start = Instant::now();
+        self.tick = self.tick.saturating_add(1);
+
+        let per_tick = self.limits.commands_per_tick;
+        for session in self.sessions.values_mut() {
+            for _ in 0..per_tick {
+                let Some(cmd) = session.inbox.pop() else {
+                    break;
+                };
+                apply(&mut self.world, session, cmd);
+            }
+        }
+
+        let timeout = self.limits.handshake_timeout;
+        for session in self.sessions.values_mut() {
+            if session.state != SessionState::Active && session.age(now) > timeout {
+                session.disconnect(DisconnectReason::HandshakeTimeout);
+            }
+        }
+
+        let disconnected = self.reap_sessions();
+
+        let duration = start.elapsed();
+        let over_budget = duration > self.tick_period();
+        if over_budget {
+            self.overruns = self.overruns.saturating_add(1);
+        }
+        self.tick_times.record(duration);
+        TickReport {
+            tick: self.tick,
+            duration,
+            over_budget,
+            disconnected,
+        }
+    }
+
+    fn reap_sessions(&mut self) -> Vec<(SessionId, DisconnectReason)> {
+        let closing: Vec<(SessionId, DisconnectReason)> = self
+            .sessions
+            .values()
+            .filter_map(|s| s.pending_disconnect.map(|r| (s.id, r)))
+            .collect();
+        for &(id, reason) in &closing {
+            if let Some(session) = self.sessions.remove(&id) {
+                if let Some(entity) = session.entity {
+                    self.world.remove(entity);
+                }
+                if reason == DisconnectReason::ClientClosed {
+                    tracing::debug!(session = %id, "session closed");
+                } else {
+                    tracing::warn!(session = %id, ?reason, violations = session.violations, "session disconnected");
+                }
+            }
+        }
+        closing
+    }
+
+    pub fn tick_count(&self) -> u64 {
+        self.tick
+    }
+
+    pub fn tick_summary(&self) -> Option<LatencySummary> {
+        self.tick_times.summary()
+    }
+
+    pub fn overruns(&self) -> u64 {
+        self.overruns
+    }
+
+    pub fn rejections(&self) -> u64 {
+        self.rejections
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn session(&self, id: SessionId) -> Option<&Session> {
+        self.sessions.get(&id)
+    }
+
+    pub fn entity(&self, id: EntityId) -> Option<&Entity> {
+        self.world.get(id)
+    }
+
+    pub fn entity_count(&self) -> usize {
+        self.world.len()
+    }
+}
+
+/// Applies one validated command. The only place commands change the world.
+fn apply(world: &mut EntityRegistry<Entity>, session: &mut Session, cmd: Command) {
+    match cmd {
+        Command::Join => {
+            if session.state != SessionState::Joining {
+                return;
+            }
+            let entity = Entity {
+                owner: Some(session.id),
+                position: [0.0; 3],
+            };
+            match world.insert(entity) {
+                Ok(id) => {
+                    session.entity = Some(id);
+                    session.state = SessionState::Active;
+                }
+                Err(_) => session.disconnect(DisconnectReason::WorldFull),
+            }
+        }
+    }
+}

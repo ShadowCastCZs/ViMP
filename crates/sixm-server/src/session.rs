@@ -1,0 +1,265 @@
+//! Client sessions: state, bounded input queue, rate limiter.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use crate::entity::EntityId;
+
+/// Session handle. Never reused within one server run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionId(pub u64);
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "s{}", self.0)
+    }
+}
+
+/// Per-session limits. Values are hypotheses until M7 benchmarks. 🧪
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// Validated commands waiting for the tick.
+    pub inbox_capacity: usize,
+    /// Commands applied per session per tick (rest wait for the next tick).
+    pub commands_per_tick: usize,
+    /// Messages per second accepted from the client (all types).
+    pub rate_per_sec: u32,
+    /// Burst size of the rate limiter.
+    pub rate_burst: u32,
+    /// Rejected messages tolerated before the session is disconnected.
+    pub max_violations: u32,
+    /// Time a session may stay before `Active` (no valid `Hello` yet).
+    pub handshake_timeout: Duration,
+    /// Sessions allowed to be in the handshake at once (SECURITY.md §8:
+    /// limit of unverified connections), so they cannot fill `max_clients`.
+    pub max_pending_handshakes: usize,
+}
+
+impl Default for SessionLimits {
+    fn default() -> Self {
+        Self {
+            inbox_capacity: 64,
+            commands_per_tick: 8,
+            rate_per_sec: 60,
+            rate_burst: 30,
+            max_violations: 8,
+            handshake_timeout: Duration::from_secs(5),
+            max_pending_handshakes: 16,
+        }
+    }
+}
+
+/// Handshake progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// Connected, waiting for `Hello`.
+    AwaitingHello,
+    /// `Hello` validated and queued; the tick has not applied it yet.
+    Joining,
+    /// Joined the world.
+    Active,
+}
+
+/// Why the server ends a session. Safe to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectReason {
+    ProtocolVersionMismatch,
+    TooManyViolations,
+    InboxOverflow,
+    WorldFull,
+    HandshakeTimeout,
+    ClientClosed,
+}
+
+/// FIFO with a fixed capacity; pushing into a full queue fails.
+#[derive(Debug)]
+pub struct BoundedQueue<T> {
+    items: VecDeque<T>,
+    capacity: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueFull;
+
+impl<T> BoundedQueue<T> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            items: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    pub fn push(&mut self, item: T) -> Result<(), QueueFull> {
+        if self.items.len() >= self.capacity {
+            return Err(QueueFull);
+        }
+        self.items.push_back(item);
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        self.items.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+/// Token bucket with integer micro-token arithmetic.
+#[derive(Debug, Clone)]
+pub struct TokenBucket {
+    micro_tokens: u64,
+    capacity_micro: u64,
+    rate_per_sec: u64,
+    last: Instant,
+}
+
+const MICRO: u64 = 1_000_000;
+
+impl TokenBucket {
+    /// Starts full.
+    pub fn new(rate_per_sec: u32, burst: u32, now: Instant) -> Self {
+        let capacity_micro = u64::from(burst).saturating_mul(MICRO);
+        Self {
+            micro_tokens: capacity_micro,
+            capacity_micro,
+            rate_per_sec: u64::from(rate_per_sec),
+            last: now,
+        }
+    }
+
+    /// Takes one token if available. Time going backwards adds nothing.
+    pub fn try_take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last);
+        self.last = self.last.max(now);
+        // micro-tokens gained = elapsed_us * rate (1 token = 1e6 micro-tokens).
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let gained = elapsed_us.saturating_mul(self.rate_per_sec);
+        self.micro_tokens = self
+            .micro_tokens
+            .saturating_add(gained)
+            .min(self.capacity_micro);
+        if self.micro_tokens >= MICRO {
+            self.micro_tokens = self.micro_tokens.saturating_sub(MICRO);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A validated request from a client, ready for the tick. Never a result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Client completed the version check and asks to join the world.
+    Join,
+}
+
+/// One connected client.
+#[derive(Debug)]
+pub struct Session {
+    pub id: SessionId,
+    pub state: SessionState,
+    pub inbox: BoundedQueue<Command>,
+    pub limiter: TokenBucket,
+    pub violations: u32,
+    pub entity: Option<EntityId>,
+    pub pending_disconnect: Option<DisconnectReason>,
+    pub connected_at: Instant,
+}
+
+impl Session {
+    pub fn new(id: SessionId, limits: &SessionLimits, now: Instant) -> Self {
+        Self {
+            id,
+            state: SessionState::AwaitingHello,
+            inbox: BoundedQueue::new(limits.inbox_capacity),
+            limiter: TokenBucket::new(limits.rate_per_sec, limits.rate_burst, now),
+            violations: 0,
+            entity: None,
+            pending_disconnect: None,
+            connected_at: now,
+        }
+    }
+
+    /// Marks the session for disconnect; the first reason wins.
+    pub fn disconnect(&mut self, reason: DisconnectReason) {
+        self.pending_disconnect.get_or_insert(reason);
+    }
+
+    pub fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.connected_at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_is_bounded() {
+        let mut q = BoundedQueue::new(2);
+        q.push(1).unwrap();
+        q.push(2).unwrap();
+        assert_eq!(q.push(3), Err(QueueFull));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop(), Some(1));
+        q.push(3).unwrap();
+        assert_eq!((q.pop(), q.pop(), q.pop()), (Some(2), Some(3), None));
+    }
+
+    #[test]
+    fn zero_capacity_queue_rejects_everything() {
+        let mut q = BoundedQueue::new(0);
+        assert_eq!(q.push(()), Err(QueueFull));
+    }
+
+    #[test]
+    fn bucket_allows_burst_then_refills() {
+        let t0 = Instant::now();
+        let mut b = TokenBucket::new(10, 3, t0);
+        assert!(b.try_take(t0) && b.try_take(t0) && b.try_take(t0));
+        assert!(!b.try_take(t0));
+        assert!(!b.try_take(t0 + Duration::from_millis(50)));
+        assert!(b.try_take(t0 + Duration::from_millis(100)));
+        assert!(!b.try_take(t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn bucket_never_exceeds_burst() {
+        let t0 = Instant::now();
+        let mut b = TokenBucket::new(1000, 2, t0);
+        let later = t0 + Duration::from_secs(3600);
+        assert!(b.try_take(later) && b.try_take(later));
+        assert!(!b.try_take(later));
+    }
+
+    #[test]
+    fn bucket_ignores_time_going_backwards() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let mut b = TokenBucket::new(1, 1, t1);
+        assert!(b.try_take(t1));
+        assert!(!b.try_take(t0));
+        assert!(!b.try_take(t1));
+    }
+
+    #[test]
+    fn first_disconnect_reason_wins() {
+        let limits = SessionLimits::default();
+        let mut s = Session::new(SessionId(1), &limits, Instant::now());
+        s.disconnect(DisconnectReason::InboxOverflow);
+        s.disconnect(DisconnectReason::ClientClosed);
+        assert_eq!(s.pending_disconnect, Some(DisconnectReason::InboxOverflow));
+    }
+}

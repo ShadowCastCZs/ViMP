@@ -2,8 +2,10 @@
 (max ~30 řádků; hotové smaž nebo sbal)
 
 ## Teď (M0 / Úloha 1)
-- [ ] Ověřit první běh CI na GitHubu (SHA-256 repo × `actions/checkout`)
-- [ ] Krok 2: tick loop, entity registry (`index + generation`), centrální validační vrstva, rate limit `Hello`
+- [ ] Krok 3: QUIC transport (ADR-0001), síťová vlákna → `Server` přes omezený kanál, handshake s test tokenem za `dev-insecure`, simulovaní klienti
+- [ ] Omezit logování odmítnutých zpráv (SECURITY §13, P1) – zatím `debug` na každou, `warn` jen při odpojení
+- [ ] Porušení session nikdy neubývají ani v čase → nahradit skórováním v čase (SECURITY §6, P1)
+- [ ] `connect` počítá rozpracované handshaky průchodem všech session (O(n), n ≤ max_clients) – při růstu limitu držet čítač
 - [ ] Spike transportu podle ADR-0001 › Ověření (RTT, režie, ztráty), výsledek zapsat do ADR
 - [ ] Konfigurační soubor (zatím jen env) – `AGENTS.md` › Konvence
 - [ ] Model hrozeb v1 (`SECURITY.md` §1 upřesnit)

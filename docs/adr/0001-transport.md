@@ -17,6 +17,7 @@ Rozpočty (`ARCHITECTURE.md` §1, 🧪): tick 30 Hz, datagram ≤ 1200 B bez IP 
 
 ## Rozhodnutí
 **QUIC přes `quinn`** (s `rustls`), za vlastním traitem `Transport` v `sixm-server` a `sixm-client`, aby šel vyměnit.
+  *Implementováno 2026-12-09 (Úloha 2, krok 2):* server `transport::ServerTransport` (tick vlákno v `runner`, QUIC v `net`, paměťový transport `transport::memory` pro testy), klient `ClientTransport` + `ClientSession<T>` (`RawConnection` = QUIC).
 - **Pohyb, vstupy a snapshoty** jdou přes nespolehlivé QUIC datagramy. Zprávu, která se nevejde do `max_datagram_size()`, odesílatel odmítne a nefragmentuje ji.
 - **Spolehlivé události** (handshake, chat, interakce, inventář) jdou přes jeden obousměrný stream na relaci, později podle potřeby přes několik streamů podle kategorie.
 - **0-RTT je vypnuté** (replay).

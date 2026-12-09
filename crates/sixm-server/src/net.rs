@@ -15,24 +15,27 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, Incoming, RecvStream, SendStream, VarInt};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use sixm_proto::Channel;
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, STREAM_LEN_PREFIX, StreamBuffer};
-use sixm_proto::{Channel, Disconnect, DisconnectCode, PROTOCOL_VERSION, encode_frame};
 use tokio::sync::mpsc;
 
+pub use crate::runner::{MetricsSnapshot, log_summary};
+
 use crate::config::ServerConfig;
-use crate::metrics::{LatencySummary, TrafficBudget, TrafficReport, TrafficSample};
-use crate::server::{ConnectError, DEFAULT_MAX_ENTITIES, Server, TickReport};
-use crate::session::{DisconnectReason, SessionId, SessionLimits, TokenBucket};
+use crate::metrics::{TrafficBudget, TrafficReport, TrafficSample};
+use crate::runner::{SharedMetrics, TickLimits, TickThread, update_metrics};
+use crate::server::{DEFAULT_MAX_ENTITIES, Server};
+use crate::session::{SessionLimits, TokenBucket};
+use crate::transport::{ConnId, SendError, ServerTransport, TransportEvent};
 
 /// ALPN protocol id; a client speaking anything else fails the TLS handshake.
 pub const ALPN: &[u8] = b"sixm";
@@ -135,33 +138,6 @@ impl std::fmt::Display for NetError {
 
 impl std::error::Error for NetError {}
 
-type ConnId = u64;
-
-/// Latest metrics of a running server, refreshed every
-/// [`NetLimits::metrics_interval`] (ROADMAP Úloha 1, krok 5).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct MetricsSnapshot {
-    /// Tick-time summary over the last `TICK_WINDOW` ticks.
-    pub tick: Option<LatencySummary>,
-    pub ticks: u64,
-    pub overruns: u64,
-    pub sessions: usize,
-    pub rejections: u64,
-    /// Per-client traffic over the last full interval.
-    pub traffic: Option<TrafficReport>,
-    /// Client datagrams dropped over the rate budget since start.
-    pub datagram_drops: u64,
-    /// Snapshot ack lag in ticks over acking sessions: (mean, max).
-    pub ack_lag: Option<(f64, u64)>,
-}
-
-type SharedMetrics = Arc<Mutex<MetricsSnapshot>>;
-
-fn update_metrics(metrics: &SharedMetrics, f: impl FnOnce(&mut MetricsSnapshot)) {
-    let mut guard = metrics.lock().unwrap_or_else(PoisonError::into_inner);
-    f(&mut guard);
-}
-
 /// Application bytes of one connection (frames, before QUIC).
 #[derive(Debug, Default)]
 struct PayloadCounters {
@@ -217,15 +193,64 @@ struct FrameEvent {
     bytes: Vec<u8>,
 }
 
+/// QUIC side of [`ServerTransport`], owned by the tick thread. Connection
+/// tasks feed it through bounded channels; it never blocks.
+struct QuicServerTransport {
+    life_rx: std_mpsc::Receiver<Lifecycle>,
+    frame_rx: std_mpsc::Receiver<FrameEvent>,
+    outs: HashMap<ConnId, mpsc::Sender<OutFrame>>,
+}
+
+impl ServerTransport for QuicServerTransport {
+    fn poll(&mut self, max_frames: usize, out: &mut Vec<TransportEvent>) {
+        // Lifecycle first, so a connection is known before its frames.
+        while let Ok(event) = self.life_rx.try_recv() {
+            match event {
+                Lifecycle::Connected { conn, out: tx } => {
+                    self.outs.insert(conn, tx);
+                    out.push(TransportEvent::Connected(conn));
+                }
+                Lifecycle::Closed { conn } => {
+                    self.outs.remove(&conn);
+                    out.push(TransportEvent::Closed(conn));
+                }
+            }
+        }
+        for event in self.frame_rx.try_iter().take(max_frames) {
+            out.push(TransportEvent::Frame {
+                conn: event.conn,
+                channel: event.channel,
+                bytes: event.bytes,
+            });
+        }
+    }
+
+    fn send(&mut self, conn: ConnId, channel: Channel, frame: Vec<u8>) -> Result<(), SendError> {
+        let tx = self.outs.get(&conn).ok_or(SendError::Closed)?;
+        tx.try_send(OutFrame {
+            channel,
+            bytes: frame,
+        })
+        .map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => SendError::Full,
+            mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+        })
+    }
+
+    /// Dropping the sender lets the writer flush queued frames, finish the
+    /// stream and close the connection.
+    fn close(&mut self, conn: ConnId) {
+        self.outs.remove(&conn);
+    }
+}
+
 /// A running server: network runtime plus tick thread.
 #[derive(Debug)]
 pub struct RunningServer {
     local_addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    tick_thread: Option<JoinHandle<Server>>,
+    tick: Option<TickThread>,
     endpoint: Endpoint,
     runtime: Option<tokio::runtime::Runtime>,
-    metrics: SharedMetrics,
 }
 
 impl RunningServer {
@@ -265,8 +290,6 @@ impl RunningServer {
 
         let (life_tx, life_rx) = std_mpsc::channel::<Lifecycle>();
         let (frame_tx, frame_rx) = std_mpsc::sync_channel::<FrameEvent>(net.frame_queue);
-        let stop = Arc::new(AtomicBool::new(false));
-
         let metrics = SharedMetrics::default();
         let registry = ConnRegistry::default();
         runtime.spawn(accept_loop(
@@ -279,30 +302,33 @@ impl RunningServer {
         runtime.spawn(traffic_reporter(registry, Arc::clone(&metrics), net));
 
         let server = Server::new(cfg, limits, DEFAULT_MAX_ENTITIES);
-        let tick_stop = Arc::clone(&stop);
-        let tick_metrics = Arc::clone(&metrics);
-        let tick_thread = std::thread::Builder::new()
-            .name("sixm-tick".into())
-            .spawn(move || tick_loop(server, life_rx, frame_rx, tick_stop, net, tick_metrics))
+        let transport = QuicServerTransport {
+            life_rx,
+            frame_rx,
+            outs: HashMap::new(),
+        };
+        let tick_limits = TickLimits {
+            events_per_tick: net.events_per_tick,
+            metrics_interval: net.metrics_interval,
+        };
+        let tick = TickThread::spawn_with_metrics(server, transport, tick_limits, metrics)
             .map_err(|e| NetError::Runtime(e.to_string()))?;
 
         tracing::info!(%local_addr, "QUIC endpoint listening");
         Ok(Self {
             local_addr,
-            stop,
-            tick_thread: Some(tick_thread),
+            tick: Some(tick),
             endpoint,
             runtime: Some(runtime),
-            metrics,
         })
     }
 
     /// Latest metrics (tick time, sessions, per-client traffic).
     pub fn metrics(&self) -> MetricsSnapshot {
-        self.metrics
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.tick
+            .as_ref()
+            .map(TickThread::metrics)
+            .unwrap_or_default()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -312,8 +338,7 @@ impl RunningServer {
     /// Disconnects every client with `ServerShutdown`, stops the tick thread
     /// and the endpoint, and returns the final server state.
     pub fn shutdown(mut self) -> Option<Server> {
-        self.stop.store(true, Ordering::Release);
-        let server = self.tick_thread.take().and_then(|t| t.join().ok());
+        let server = self.tick.take().and_then(TickThread::shutdown);
         if let Some(rt) = self.runtime.take() {
             let endpoint = self.endpoint.clone();
             rt.block_on(async move {
@@ -330,13 +355,7 @@ impl RunningServer {
     /// Blocks until the tick thread ends (only after [`Self::shutdown`] or a
     /// fatal error), for the binary.
     pub fn is_running(&self) -> bool {
-        self.tick_thread.as_ref().is_some_and(|t| !t.is_finished())
-    }
-}
-
-impl Drop for RunningServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.tick.as_ref().is_some_and(TickThread::is_running)
     }
 }
 
@@ -615,147 +634,6 @@ async fn write_frames(
     let _ = send.finish();
     let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
     close_code::NORMAL
-}
-
-/// Tick thread: owns the [`Server`], applies network events, runs ticks at
-/// the configured rate and hands outgoing frames to connections.
-fn tick_loop(
-    mut server: Server,
-    life_rx: std_mpsc::Receiver<Lifecycle>,
-    frame_rx: std_mpsc::Receiver<FrameEvent>,
-    stop: Arc<AtomicBool>,
-    net: NetLimits,
-    metrics: SharedMetrics,
-) -> Server {
-    let mut conn_to_session: HashMap<ConnId, SessionId> = HashMap::new();
-    let mut outs: HashMap<SessionId, mpsc::Sender<OutFrame>> = HashMap::new();
-    let period = server.tick_period();
-    let mut next = Instant::now();
-    let mut last_summary = next;
-    loop {
-        let now = Instant::now();
-        // Lifecycle first, so a connection is known before its frames.
-        while let Ok(event) = life_rx.try_recv() {
-            match event {
-                Lifecycle::Connected { conn, out } => match server.connect(now) {
-                    Ok(id) => {
-                        conn_to_session.insert(conn, id);
-                        outs.insert(id, out);
-                    }
-                    Err(err) => {
-                        tracing::debug!(conn, ?err, "connection refused");
-                        let code = match err {
-                            ConnectError::ServerFull => DisconnectCode::ServerFull,
-                            // Transient: the client may retry shortly.
-                            ConnectError::TooManyPendingHandshakes => DisconnectCode::Overloaded,
-                        };
-                        refuse(&out, code);
-                    }
-                },
-                Lifecycle::Closed { conn } => {
-                    if let Some(id) = conn_to_session.remove(&conn) {
-                        server.close(id);
-                    }
-                }
-            }
-        }
-        for event in frame_rx.try_iter().take(net.events_per_tick) {
-            if let Some(&id) = conn_to_session.get(&event.conn) {
-                server.receive(id, event.channel, &event.bytes, now);
-            }
-        }
-        let stopping = stop.load(Ordering::Acquire);
-        if stopping {
-            server.disconnect_all(DisconnectReason::ServerShutdown);
-        }
-
-        let report = server.tick_at(now);
-        dispatch(&mut server, &mut outs, &mut conn_to_session, &report);
-
-        if stopping {
-            return server;
-        }
-        if now.saturating_duration_since(last_summary) >= net.metrics_interval {
-            log_summary(&server);
-            update_metrics(&metrics, |m| {
-                m.tick = server.tick_summary();
-                m.ticks = server.tick_count();
-                m.overruns = server.overruns();
-                m.sessions = server.session_count();
-                m.rejections = server.rejections();
-                m.ack_lag = server.ack_lag_summary();
-                m.datagram_drops = server.datagram_drops();
-            });
-            last_summary = now;
-        }
-        next = next.checked_add(period).unwrap_or(now);
-        let after = Instant::now();
-        match next.checked_duration_since(after) {
-            Some(wait) => std::thread::sleep(wait),
-            None => next = after,
-        }
-    }
-}
-
-/// Sends this tick's frames, then drops the senders of ended sessions so
-/// their writers flush and close.
-fn dispatch(
-    server: &mut Server,
-    outs: &mut HashMap<SessionId, mpsc::Sender<OutFrame>>,
-    conn_to_session: &mut HashMap<ConnId, SessionId>,
-    report: &TickReport,
-) {
-    for out in server.take_outgoing() {
-        let Some(tx) = outs.get(&out.session) else {
-            continue;
-        };
-        let channel = out.channel;
-        let sent = tx.try_send(OutFrame {
-            channel,
-            bytes: out.frame,
-        });
-        // A full queue drops a datagram (newer state follows next tick) but
-        // ends the session for a stream frame instead of buffering forever.
-        if sent.is_err() && channel == Channel::Stream {
-            server.disconnect(out.session, DisconnectReason::Overloaded);
-        }
-    }
-    for (id, _) in &report.disconnected {
-        outs.remove(id);
-        conn_to_session.retain(|_, s| s != id);
-    }
-}
-
-fn refuse(out: &mpsc::Sender<OutFrame>, code: DisconnectCode) {
-    let msg = Disconnect {
-        code,
-        server_protocol_version: PROTOCOL_VERSION,
-    };
-    let mut buf = [0u8; 16];
-    if let Ok(len) = encode_frame(&msg, &mut buf)
-        && let Some(frame) = buf.get(..len)
-    {
-        let _ = out.try_send(OutFrame {
-            channel: Channel::Stream,
-            bytes: frame.to_vec(),
-        });
-    }
-}
-
-pub fn log_summary(server: &Server) {
-    if let Some(s) = server.tick_summary() {
-        tracing::info!(
-            ticks = server.tick_count(),
-            mean_us = s.mean.as_micros(),
-            p95_us = s.p95.as_micros(),
-            p99_us = s.p99.as_micros(),
-            max_us = s.max.as_micros(),
-            overruns = server.overruns(),
-            sessions = server.session_count(),
-            rejections = server.rejections(),
-            "tick time"
-        );
-    }
 }
 
 /// Every `metrics_interval`: per-client UDP and payload bytes per second from

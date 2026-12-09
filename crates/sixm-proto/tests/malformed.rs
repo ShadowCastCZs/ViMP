@@ -6,7 +6,8 @@
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME, StreamBuffer};
 use sixm_proto::{
     BoundedString, BoundedVec, Channel, Direction, Disconnect, DisconnectCode, EntityState, Hello,
-    MAX_COORD, Message, MessageType, ProtoError, Snapshot, Welcome, decode_frame, encode_frame,
+    MAX_COORD, Message, MessageType, ProtoError, Snapshot, SnapshotAck, Welcome, decode_frame,
+    encode_frame,
 };
 
 /// Decodes `bytes` as whatever type the header names; mirrors the fuzz target.
@@ -17,6 +18,7 @@ fn decode_any(bytes: &[u8], channel: Channel, from: Direction) -> Result<(), Pro
         MessageType::Welcome => frame.decode::<Welcome>().map(drop),
         MessageType::Disconnect => frame.decode::<Disconnect>().map(drop),
         MessageType::Snapshot => frame.decode::<Snapshot>().map(drop),
+        MessageType::SnapshotAck => frame.decode::<SnapshotAck>().map(drop),
     }
 }
 
@@ -72,6 +74,14 @@ fn samples() -> Vec<(Vec<u8>, Channel, Direction)> {
             encode(&snapshot),
             Channel::Datagram,
             Direction::ServerToClient,
+        ),
+        (
+            encode(&SnapshotAck {
+                last_tick: u64::MAX,
+                history: u32::MAX,
+            }),
+            Channel::Datagram,
+            Direction::ClientToServer,
         ),
     ]
 }
@@ -172,7 +182,7 @@ fn mutated_frames_never_panic() {
     };
     let samples = samples();
     for _ in 0..20_000 {
-        let (base, channel, from) = &samples[(next() % 4) as usize];
+        let (base, channel, from) = &samples[(next() % samples.len() as u64) as usize];
         let mut m = base.clone();
         for _ in 0..=(next() % 4) {
             match next() % 3 {

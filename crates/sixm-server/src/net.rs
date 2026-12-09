@@ -149,6 +149,10 @@ pub struct MetricsSnapshot {
     pub rejections: u64,
     /// Per-client traffic over the last full interval.
     pub traffic: Option<TrafficReport>,
+    /// Client datagrams dropped over the rate budget since start.
+    pub datagram_drops: u64,
+    /// Snapshot ack lag in ticks over acking sessions: (mean, max).
+    pub ack_lag: Option<(f64, u64)>,
 }
 
 type SharedMetrics = Arc<Mutex<MetricsSnapshot>>;
@@ -679,6 +683,8 @@ fn tick_loop(
                 m.overruns = server.overruns();
                 m.sessions = server.session_count();
                 m.rejections = server.rejections();
+                m.ack_lag = server.ack_lag_summary();
+                m.datagram_drops = server.datagram_drops();
             });
             last_summary = now;
         }

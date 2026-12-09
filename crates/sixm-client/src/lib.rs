@@ -18,7 +18,7 @@ use rustls_pki_types::CertificateDer;
 use sixm_proto::frame::{StreamBuffer, encode_stream_frame};
 use sixm_proto::{
     BoundedString, Channel, Direction, Disconnect, DisconnectCode, Hello, MessageType,
-    PROTOCOL_VERSION, ProtoError, Snapshot, Welcome, decode_frame,
+    PROTOCOL_VERSION, ProtoError, Snapshot, SnapshotAck, Welcome, decode_frame, encode_frame,
 };
 
 /// Must match the server's ALPN.
@@ -116,6 +116,9 @@ impl RawConnection {
         let mut transport = quinn::TransportConfig::default();
         transport.keep_alive_interval(Some(Duration::from_secs(2)));
         transport.max_concurrent_uni_streams(VarInt::from_u32(0));
+        // Acks and inputs go stale fast: under congestion QUIC drops the
+        // oldest queued datagrams instead of releasing a burst later.
+        transport.datagram_send_buffer_size(4 * 1024);
         client_config.transport_config(Arc::new(transport));
 
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -260,6 +263,15 @@ impl RawConnection {
     }
 
     /// Closes the connection gracefully.
+    /// Sends a `SnapshotAck` datagram (dropped silently by QUIC if it cannot
+    /// be sent now; the next ack supersedes it).
+    pub fn send_ack(&self, ack: &SnapshotAck) -> Result<(), ClientError> {
+        let mut buf = [0u8; 1 + SnapshotAck::MAX_PAYLOAD];
+        let n = encode_frame(ack, &mut buf).map_err(ClientError::Protocol)?;
+        let frame = buf.get(..n).ok_or(ClientError::Config("ack buffer"))?;
+        self.send_datagram(frame)
+    }
+
     /// Current RTT estimate of the QUIC path (measurement only).
     pub fn rtt(&self) -> Duration {
         self.connection.stats().path.rtt

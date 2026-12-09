@@ -165,9 +165,18 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
                 let tick_rate = conn.welcome.tick_rate_hz;
                 let mut trace = ClientTrace::default();
                 let mut rejected = 0u64;
+                let mut acks = sixm_client::interp::SnapshotBuffer::new(64);
+                let mut last_acked = None;
                 while t0.elapsed() < window {
                     match conn.raw.recv_snapshot(&mut rejected).await {
                         Ok((snap, len)) => {
+                            acks.insert(&snap);
+                            if let Some(ack) = acks.ack()
+                                && last_acked != Some(ack.last_tick)
+                            {
+                                let _ = conn.raw.send_ack(&ack);
+                                last_acked = Some(ack.last_tick);
+                            }
                             trace.bytes = trace.bytes.saturating_add(len as u64);
                             trace.arrivals.push(Arrival {
                                 at: t0.elapsed(),

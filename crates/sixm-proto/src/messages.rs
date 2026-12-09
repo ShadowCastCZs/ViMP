@@ -15,12 +15,18 @@ pub enum MessageType {
     Welcome = 2,
     Disconnect = 3,
     Snapshot = 4,
+    SnapshotAck = 5,
 }
 
 impl MessageType {
     /// All message types, for registry-wide tests.
-    pub const ALL: &'static [Self] =
-        &[Self::Hello, Self::Welcome, Self::Disconnect, Self::Snapshot];
+    pub const ALL: &'static [Self] = &[
+        Self::Hello,
+        Self::Welcome,
+        Self::Disconnect,
+        Self::Snapshot,
+        Self::SnapshotAck,
+    ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -28,6 +34,7 @@ impl MessageType {
             2 => Some(Self::Welcome),
             3 => Some(Self::Disconnect),
             4 => Some(Self::Snapshot),
+            5 => Some(Self::SnapshotAck),
             _ => None,
         }
     }
@@ -35,13 +42,13 @@ impl MessageType {
     pub const fn channel(self) -> Channel {
         match self {
             Self::Hello | Self::Welcome | Self::Disconnect => Channel::Stream,
-            Self::Snapshot => Channel::Datagram,
+            Self::Snapshot | Self::SnapshotAck => Channel::Datagram,
         }
     }
 
     pub const fn direction(self) -> Direction {
         match self {
-            Self::Hello => Direction::ClientToServer,
+            Self::Hello | Self::SnapshotAck => Direction::ClientToServer,
             Self::Welcome | Self::Disconnect | Self::Snapshot => Direction::ServerToClient,
         }
     }
@@ -53,6 +60,7 @@ impl MessageType {
             Self::Welcome => Welcome::MAX_PAYLOAD,
             Self::Disconnect => Disconnect::MAX_PAYLOAD,
             Self::Snapshot => Snapshot::MAX_PAYLOAD,
+            Self::SnapshotAck => SnapshotAck::MAX_PAYLOAD,
         }
     }
 }
@@ -233,5 +241,47 @@ impl Message for Snapshot {
             .as_slice()
             .iter()
             .try_for_each(EntityState::validate)
+    }
+}
+
+/// Client → server, unreliable datagram: which snapshots arrived complete
+/// (all parts). Basis for delta snapshots (M5); the server never trusts it
+/// beyond "the client claims to have these ticks" and rejects ticks it has
+/// not sent yet.
+///
+/// Acks may arrive out of order or get lost, so each one also carries the
+/// 32 ticks before `last_tick`: bit `i` of `history` set = tick
+/// `last_tick - 1 - i` arrived complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotAck {
+    /// Newest server tick the client received completely.
+    pub last_tick: u64,
+    pub history: u32,
+}
+
+impl SnapshotAck {
+    /// u64 varint (10) + u32 varint (5).
+    pub const MAX_PAYLOAD: usize = 10 + 5;
+
+    /// Ticks acknowledged by this message, newest first (at most 33).
+    pub fn acked_ticks(&self) -> impl Iterator<Item = u64> + '_ {
+        let older = (0..32u32).filter_map(move |i| {
+            let bit = 1u32.checked_shl(i)?;
+            if self.history & bit == 0 {
+                return None;
+            }
+            self.last_tick.checked_sub(u64::from(i))?.checked_sub(1)
+        });
+        std::iter::once(self.last_tick).chain(older)
+    }
+}
+
+impl Message for SnapshotAck {
+    const TYPE: MessageType = MessageType::SnapshotAck;
+
+    /// Any values are structurally valid; consistency with the server's
+    /// tick is checked in the server's validation layer.
+    fn validate(&self) -> Result<(), ProtoError> {
+        Ok(())
     }
 }

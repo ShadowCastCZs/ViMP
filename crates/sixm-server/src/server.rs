@@ -76,6 +76,7 @@ pub struct Server {
     rejections: u64,
     outgoing: Vec<Outbound>,
     snapshot_truncations: u64,
+    datagram_drops: u64,
     #[cfg(feature = "dev-insecure")]
     bench: Option<crate::bench_world::BenchWorld>,
 }
@@ -98,6 +99,7 @@ impl Server {
             rejections: 0,
             outgoing: Vec::new(),
             snapshot_truncations: 0,
+            datagram_drops: 0,
             #[cfg(feature = "dev-insecure")]
             bench,
         }
@@ -151,7 +153,17 @@ impl Server {
         match result {
             Ok(()) => ReceiveOutcome::Accepted,
             Err(rejection) => {
-                if rejection != Rejection::SessionClosing {
+                // Datagrams are unreliable by design and arrive in bursts
+                // after QUIC loss recovery: over budget they are dropped and
+                // counted, not punished. Stream messages over budget are.
+                let datagram_over_budget = channel == Channel::Datagram
+                    && matches!(
+                        rejection,
+                        Rejection::RateLimited | Rejection::AckRateLimited
+                    );
+                if datagram_over_budget {
+                    self.datagram_drops = self.datagram_drops.saturating_add(1);
+                } else if rejection != Rejection::SessionClosing {
                     self.rejections = self.rejections.saturating_add(1);
                     session.violations = session.violations.saturating_add(1);
                     tracing::debug!(session = %id, ?rejection, "message rejected");
@@ -322,6 +334,9 @@ impl Server {
                 visible.swap(0, pos);
             }
             let states: Vec<EntityState> = visible.into_iter().map(|(_, s)| s).collect();
+            if let Some(s) = self.sessions.get_mut(&session) {
+                s.last_sent_tick = Some(self.tick);
+            }
             for frame in encode_snapshot(self.tick, &states) {
                 self.outgoing.push(Outbound {
                     session,
@@ -362,6 +377,32 @@ impl Server {
             }
             None => false,
         }
+    }
+
+    /// Ticks between the newest snapshot sent to a session and the newest
+    /// one it acknowledged (`None` before the first ack).
+    pub fn ack_lag(&self, id: SessionId) -> Option<u64> {
+        let s = self.sessions.get(&id)?;
+        Some(s.last_sent_tick?.saturating_sub(s.acked?.last_tick))
+    }
+
+    /// Ack lag over sessions that acknowledged at least once:
+    /// (mean, max) in ticks.
+    pub fn ack_lag_summary(&self) -> Option<(f64, u64)> {
+        let lags: Vec<u64> = self
+            .sessions
+            .keys()
+            .filter_map(|id| self.ack_lag(*id))
+            .collect();
+        let max = lags.iter().copied().max()?;
+        #[allow(clippy::cast_precision_loss)] // metric value
+        let mean = lags.iter().sum::<u64>() as f64 / lags.len() as f64;
+        Some((mean, max))
+    }
+
+    /// Client datagrams dropped over the rate budget (not violations).
+    pub fn datagram_drops(&self) -> u64 {
+        self.datagram_drops
     }
 
     /// Ticks whose snapshot did not fit `MAX_PARTS` datagrams (M5 budget).
@@ -475,6 +516,10 @@ fn apply(
     ctx: ApplyCtx,
 ) -> Option<Welcome> {
     match cmd {
+        Command::Ack(ack) => {
+            session.record_ack(ack);
+            None
+        }
         Command::Join => {
             if session.state != SessionState::Joining {
                 return None;

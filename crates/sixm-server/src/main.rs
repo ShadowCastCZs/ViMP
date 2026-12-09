@@ -86,8 +86,8 @@ fn main() -> ExitCode {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // report output
 fn metrics_line(m: &MetricsSnapshot) -> String {
     let mut line = format!(
-        "METRICS ticks={} overruns={} sessions={} rejections={}",
-        m.ticks, m.overruns, m.sessions, m.rejections
+        "METRICS ticks={} overruns={} sessions={} rejections={} datagram_drops={}",
+        m.ticks, m.overruns, m.sessions, m.rejections, m.datagram_drops
     );
     if let Some(t) = m.tick {
         line.push_str(&format!(
@@ -97,6 +97,9 @@ fn metrics_line(m: &MetricsSnapshot) -> String {
             t.p99.as_micros(),
             t.max.as_micros()
         ));
+    }
+    if let Some((mean, max)) = m.ack_lag {
+        line.push_str(&format!(" ack_lag_mean={mean:.2} ack_lag_max={max}"));
     }
     if let Some(r) = m.traffic {
         line.push_str(&format!(

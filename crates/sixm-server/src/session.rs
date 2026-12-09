@@ -1,5 +1,6 @@
 //! Client sessions: state, bounded input queue, rate limiter.
 
+use sixm_proto::SnapshotAck;
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -36,6 +37,10 @@ pub struct SessionLimits {
     /// Sessions allowed to be in the handshake at once (SECURITY.md §8:
     /// limit of unverified connections), so they cannot fill `max_clients`.
     pub max_pending_handshakes: usize,
+    /// `SnapshotAck` messages per second (on top of `rate_per_sec`). Must be
+    /// at least the tick rate; burst absorbs network jitter.
+    pub ack_rate_per_sec: u32,
+    pub ack_burst: u32,
 }
 
 impl Default for SessionLimits {
@@ -48,6 +53,8 @@ impl Default for SessionLimits {
             max_violations: 8,
             handshake_timeout: Duration::from_secs(5),
             max_pending_handshakes: 16,
+            ack_rate_per_sec: 40,
+            ack_burst: 40,
         }
     }
 }
@@ -186,6 +193,16 @@ impl TokenBucket {
 pub enum Command {
     /// Client completed the version check and asks to join the world.
     Join,
+    /// Client reports complete snapshots (already checked against the ticks
+    /// this session was sent).
+    Ack(SnapshotAck),
+}
+
+/// Newest acknowledgement accepted from a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckState {
+    pub last_tick: u64,
+    pub history: u32,
 }
 
 /// One connected client.
@@ -199,6 +216,11 @@ pub struct Session {
     pub entity: Option<EntityId>,
     pub pending_disconnect: Option<DisconnectReason>,
     pub connected_at: Instant,
+    /// Separate budget for `SnapshotAck` (one per tick is normal traffic).
+    pub ack_limiter: TokenBucket,
+    /// Newest snapshot tick sent to this session; acks above it are invalid.
+    pub last_sent_tick: Option<u64>,
+    pub acked: Option<AckState>,
 }
 
 impl Session {
@@ -212,12 +234,28 @@ impl Session {
             entity: None,
             pending_disconnect: None,
             connected_at: now,
+            ack_limiter: TokenBucket::new(limits.ack_rate_per_sec, limits.ack_burst, now),
+            last_sent_tick: None,
+            acked: None,
         }
     }
 
     /// Marks the session for disconnect; the first reason wins.
     pub fn disconnect(&mut self, reason: DisconnectReason) {
         self.pending_disconnect.get_or_insert(reason);
+    }
+
+    /// Keeps the newest ack; older (reordered) acks are ignored. Returns
+    /// whether the state changed.
+    pub fn record_ack(&mut self, ack: SnapshotAck) -> bool {
+        if self.acked.is_some_and(|a| ack.last_tick <= a.last_tick) {
+            return false;
+        }
+        self.acked = Some(AckState {
+            last_tick: ack.last_tick,
+            history: ack.history,
+        });
+        true
     }
 
     pub fn age(&self, now: Instant) -> Duration {

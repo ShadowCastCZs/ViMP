@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use sixm_proto::Snapshot;
+use sixm_proto::{Snapshot, SnapshotAck};
 
 /// Entity handle as replicated: (index, generation).
 pub type EntityKey = (u32, u32);
@@ -29,6 +29,8 @@ pub enum InsertOutcome {
 struct Entry {
     tick: u64,
     parts_seen: u16,
+    /// From the first part received; parts that disagree are ignored.
+    part_count: u8,
     entities: BTreeMap<EntityKey, [f32; 3]>,
 }
 
@@ -82,6 +84,7 @@ impl SnapshotBuffer {
                     Entry {
                         tick: snap.server_tick,
                         parts_seen: 0,
+                        part_count: snap.part_count,
                         entities: BTreeMap::new(),
                     },
                 );
@@ -91,7 +94,7 @@ impl SnapshotBuffer {
                 }
             }
         };
-        if entry.parts_seen & bit != 0 {
+        if entry.parts_seen & bit != 0 || snap.part_count != entry.part_count {
             return InsertOutcome::Duplicate;
         }
         entry.parts_seen |= bit;
@@ -104,6 +107,33 @@ impl SnapshotBuffer {
             self.entries.pop_front();
         }
         InsertOutcome::Inserted
+    }
+
+    /// Whether every part of `tick` arrived.
+    pub fn is_complete(&self, tick: u64) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.tick == tick)
+            .is_some_and(Entry::complete)
+    }
+
+    /// Acknowledgement of the complete ticks in the buffer: the newest one
+    /// plus a bitmask of complete ticks among the 32 before it.
+    pub fn ack(&self) -> Option<SnapshotAck> {
+        let last = self.entries.iter().rev().find(|e| e.complete())?.tick;
+        let history = self
+            .entries
+            .iter()
+            .filter(|e| e.complete() && e.tick < last)
+            .filter_map(|e| {
+                let back = last.checked_sub(e.tick)?.checked_sub(1)?;
+                1u32.checked_shl(u32::try_from(back).ok()?)
+            })
+            .fold(0u32, |acc, bit| acc | bit);
+        Some(SnapshotAck {
+            last_tick: last,
+            history,
+        })
     }
 
     /// Positions at fractional server tick `t`.
@@ -142,6 +172,15 @@ impl SnapshotBuffer {
                 (*key, pos)
             })
             .collect()
+    }
+}
+
+impl Entry {
+    fn complete(&self) -> bool {
+        let all = 1u16
+            .checked_shl(u32::from(self.part_count))
+            .map_or(u16::MAX, |b| b.wrapping_sub(1));
+        self.part_count > 0 && self.parts_seen & all == all
     }
 }
 
@@ -425,5 +464,40 @@ mod tests {
         let r = simulate(2.0, 0, 0);
         assert_eq!(r.hold_fraction, 0.0);
         assert!(r.max_step <= SPEED * 0.3);
+    }
+
+    #[test]
+    fn ack_covers_complete_ticks_only() {
+        let mut b = SnapshotBuffer::new(64);
+        assert_eq!(b.ack(), None);
+        b.insert(&snap(10, 0, 1, &[]));
+        b.insert(&snap(11, 0, 2, &[])); // incomplete
+        b.insert(&snap(12, 0, 1, &[]));
+        b.insert(&snap(14, 1, 2, &[]));
+        b.insert(&snap(14, 0, 2, &[]));
+        let ack = b.ack().unwrap();
+        assert_eq!(ack.last_tick, 14);
+        // 12 is 2 back (bit 1), 10 is 4 back (bit 3); 11 and 13 missing.
+        assert_eq!(ack.history, 0b1010);
+        assert_eq!(ack.acked_ticks().collect::<Vec<_>>(), vec![14, 12, 10]);
+        assert!(b.is_complete(12) && !b.is_complete(11));
+    }
+
+    #[test]
+    fn ack_history_is_limited_to_32_ticks() {
+        let mut b = SnapshotBuffer::new(64);
+        for t in 0..50 {
+            b.insert(&snap(t, 0, 1, &[]));
+        }
+        let ack = b.ack().unwrap();
+        assert_eq!((ack.last_tick, ack.history), (49, u32::MAX));
+    }
+
+    #[test]
+    fn inconsistent_part_count_is_ignored() {
+        let mut b = SnapshotBuffer::new(8);
+        b.insert(&snap(5, 0, 2, &[]));
+        assert_eq!(b.insert(&snap(5, 1, 3, &[])), InsertOutcome::Duplicate);
+        assert!(!b.is_complete(5));
     }
 }

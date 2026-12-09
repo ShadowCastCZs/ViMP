@@ -7,15 +7,17 @@
 //! 4. protocol version (read before the full decode, so an older client is
 //!    rejected gracefully),
 //! 5. payload decode with bounded types and field range checks,
-//! 6. authentication and other consistency checks with server state.
+//! 6. authentication and other consistency checks with server state
+//!    (e.g. an ack only for ticks this session was sent; acks also have
+//!    their own rate limit).
 //!
 //! Every failure is a [`Rejection`]; nothing is applied (fail closed).
 
 use std::time::Instant;
 
 use sixm_proto::{
-    Channel, Direction, Hello, MessageType, PROTOCOL_VERSION, ProtoError, decode_frame,
-    peek_hello_version,
+    Channel, Direction, Hello, MessageType, PROTOCOL_VERSION, ProtoError, SnapshotAck,
+    decode_frame, peek_hello_version,
 };
 
 use crate::auth::AuthPolicy;
@@ -34,6 +36,10 @@ pub enum Rejection {
         client: u16,
     },
     AuthFailed,
+    /// Over the separate `SnapshotAck` budget.
+    AckRateLimited,
+    /// `SnapshotAck` for a tick this session has not been sent.
+    AckForUnsentTick,
     InboxFull,
     SessionClosing,
 }
@@ -70,6 +76,8 @@ pub fn validate(
     let allowed = match (session.state, frame.msg_type) {
         (SessionState::AwaitingHello, MessageType::Hello) => true,
         (SessionState::Joining | SessionState::Active, MessageType::Hello) => false,
+        (SessionState::Active, MessageType::SnapshotAck) => true,
+        (SessionState::AwaitingHello | SessionState::Joining, MessageType::SnapshotAck) => false,
         // Server→client types never pass `decode_frame` from a client.
         (_, MessageType::Welcome | MessageType::Disconnect | MessageType::Snapshot) => false,
     };
@@ -91,6 +99,17 @@ pub fn validate(
             }
             session.state = SessionState::Joining;
             Ok(Command::Join)
+        }
+        MessageType::SnapshotAck => {
+            if !session.ack_limiter.try_take(now) {
+                return Err(Rejection::AckRateLimited);
+            }
+            let ack = frame.decode::<SnapshotAck>().map_err(Rejection::Proto)?;
+            // A client can only acknowledge what this session was sent.
+            match session.last_sent_tick {
+                Some(sent) if ack.last_tick <= sent => Ok(Command::Ack(ack)),
+                _ => Err(Rejection::AckForUnsentTick),
+            }
         }
         MessageType::Welcome | MessageType::Disconnect | MessageType::Snapshot => {
             Err(Rejection::NotAllowedInState {

@@ -83,20 +83,17 @@ Herní adaptér (dle S1), resources a sandbox (P2), admin panel (RBAC, MFA, audi
 | Škálování | benchmarky 2/10/32/64 klientů |
 | Bezpečnost | fuzz dekodéru, malformované/obří pakety, replay, rate limity, oprávnění (od M2, plně do M8) |
 
-## 🎯 Aktuální úloha pro agenta: Úloha 1 (M0 + M1 + M2 + M3, tenký řez)
-Předpoklad: složka `.claude/`, `CLAUDE.md`, `STATUS.md` a `TODO.md` jsou už v kořeni repozitáře (balíček vedle dokumentů, viz `TOOLING.md`).
+## 🎯 Aktuální úloha pro agenta: Úloha 2 (uzavřít brány M0–M3)
+**Úloha 1** (tenký řez M0–M3: workspace, tick, handshake, QUIC, snapshoty, interpolace, metriky, AOI poloměr, fuzz) je **hotová** 2026-12-09, transport potvrzen spikem (ADR-0001).
 
-Postav server-core prototyp **bez herní integrace**:
-0. **Rozhodnutí před kódem** (samostatný task, nejsilnější model, skill `adr`): ADR-001 Transport (krátký spike: latence, B/s, ztráty) a ADR-002 Formát serializace. Zapsat do `ROADMAP › Rozhodnutí`. Kroky 1+ začínají až po nich, jinak by si agent transport vybral sám.
-1. Rust workspace, CI, metriky, rámování zpráv s limity (`sixm-proto`).
-2. Server tick loop, entity registry, centrální validační vrstva.
-3. Dva a více simulovaných klientů, verzovaný handshake (test token za `dev-insecure`).
-4. Snapshot zprávy a klientský interpolation buffer.
-5. Metriky tick time (průměr, p95, p99) a bytes/sec.
-6. **Test:** změna pozice se replikuje jen klientům v definované oblasti zájmu (stačí poloměr, grid přijde v M5).
-7. **Bezpečnostní testy:** chybný, neúplný a příliš velký paket neshodí server; fuzz target dekodéru existuje.
+Doplnit, co branám a výstupům M0–M3 chybí:
+1. **Ack snapshotů (M3):** zpráva klient → server s potvrzením posledního přijatého ticku; limit, validace, rate limit, negativní testy (skill `new-message`). Základ pro delty v M5. Změna protokolu → nejsilnější model.
+2. **Rozhraní `Transport` (M0, ADR-0001):** QUIC za traitem v serveru i klientovi, tick a validace na něm nezávisí.
+3. **Reconnect a timeout (brána M2):** test opětovného připojení (nová session, stará entita zanikne), klient opakuje handshake i po timeoutu s backoffem; měření přes proxy při 20 % ztrátě.
+4. **Model hrozeb v1 (M0):** `SECURITY.md` §1 podle skutečného jádra.
+5. **Konfigurační soubor (M0, `AGENTS.md` › Konvence):** soubor + env, bezpečné výchozí hodnoty, validace (pokud zbude čas).
 
-Zatím **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
+Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
 
 ## Rozhodnutí
 | Téma | Stav |
@@ -106,6 +103,7 @@ Zatím **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní 
 | Crypto backend: `ring` vs. `aws-lc-rs` | **otevřené**: rustls 0.23.48 označil `ring` za zastaralý (bez post-kvantové výměny klíčů); `aws-lc-rs` potřebuje na Windows build nástroje. Rozhodnout před veřejným testem (P1) |
 | Benchmarky s test tokenem | **přijato 2026-12-09**: profil `perf` (optimalizace jako release, `debug-assertions = true`), takže pojistka `dev-insecure` v release platí dál; jen pro měření, ne pro nasazení |
 | Fuzzing | **přijato 2026-12-09**: `cargo-fuzz` + `libfuzzer-sys` jen v samostatném workspace `fuzz/` (mimo server a klienta), nightly jen pro fuzz; CI job 60 s na Linuxu, `cargo audit` i pro `fuzz/Cargo.lock` (cargo deny ne: licence NCSA u libFuzzer) |
+| Datagramy nad rate limitem | **přijato 2026-12-09**: datagram od klienta nad limitem se zahodí a započítá (`datagram_drops`), **není porušením** – po zotavení QUIC ze ztrát chodí acky v dávkách (bez toho server při 5 % ztrátě odpojoval platné klienty). Zprávy na streamu nad limitem porušením zůstávají. Klient má malý send buffer datagramů (4 KB), zastaralé nehromadí |
 | Poskytovatel identity (vlastní účty / Steam / Discord / jiný) | **otevřené**, uzavřít před M8 |
 | ADR-002 Formát serializace zpráv | **přijato 2026-12-09** ([0002](docs/adr/0002-serializace.md)): `postcard` + bounded typy, od M5 bit-packing pro snapshoty (vlastní ADR) |
 | Schopnosti LarpCity/Darner | **neznámé**, zjistí S1 |

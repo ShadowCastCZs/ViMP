@@ -13,7 +13,8 @@
 - **Rozděláno:** –
 - **Blokátory:** –
 - **Spike transportu (ADR-0001):** `sixm-sim proxy` (ztráta, zpoždění, jitter) + měření na klientovi; QUIC potvrzen: doručení 99/95/80 % při ztrátě 1/5/20 %, interpolace 4 ticky ≤ 0,04 % zastavení do 5 %, režie ~20–40 B/datagram, paměť stabilní 13 MB; při 20 % ztrátě 1–3 z 64 nedokončí handshake do 5 s. Podrobně v ADR-0001 › Výsledek spiku
-- **Další krok:** další úloha z ROADMAP (P1 bezpečnost / M1–M3)
+- **Úloha 2, krok 1 (ack snapshotů):** protokol v4 `SnapshotAck` (datagram, `last_tick` + 32bitová historie, max 15 B); server přijme jen ack na tick, který session poslal, vlastní rate limit 40/s; přeházené a opakované acky neškodí; klientský `SnapshotBuffer::ack()`, `send_ack`; metriky `ack_lag` a `datagram_drops`. Živě 64 klientů: ack lag 1 tick (loopback), 4–7 ticků při RTT ~110 ms; upload +0,35 kB/s. **Nalezeno a opraveno:** při 5 % ztrátě server odpojoval platné klienty (dávky acků po zotavení QUIC přes obecný rate limit) → datagramy nad limitem se jen zahazují
+- **Další krok:** Úloha 2, krok 2 (rozhraní `Transport`)
 - **Benchmark AOI (profil `perf`, loopback, 64 klientů, poloměr 150 m, entity se pohybují):**
   | Rozmístění | tick p95 / p99 | down UDP na klienta průměr / max | z toho data |
   |---|---|---|---|

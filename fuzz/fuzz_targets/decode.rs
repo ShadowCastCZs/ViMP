@@ -7,7 +7,7 @@
 use libfuzzer_sys::fuzz_target;
 use sixm_proto::frame::StreamBuffer;
 use sixm_proto::{
-    Channel, Direction, Disconnect, Hello, MessageType, Snapshot, Welcome, decode_frame,
+    Channel, Direction, Disconnect, Hello, MessageType, Snapshot, SnapshotAck, Welcome, decode_frame,
     peek_hello_version,
 };
 
@@ -23,6 +23,7 @@ fn decode_any(bytes: &[u8], channel: Channel, from: Direction) {
         MessageType::Welcome => frame.decode::<Welcome>().map(drop),
         MessageType::Disconnect => frame.decode::<Disconnect>().map(drop),
         MessageType::Snapshot => frame.decode::<Snapshot>().map(drop),
+        MessageType::SnapshotAck => frame.decode::<SnapshotAck>().map(drop),
     };
 }
 

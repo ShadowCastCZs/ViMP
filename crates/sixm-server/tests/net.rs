@@ -450,3 +450,50 @@ fn hostile_client_does_not_disturb_others() {
     );
     assert_eq!(state.overruns(), 0);
 }
+
+/// Úloha 2, krok 1: a real client acknowledges complete snapshots over
+/// QUIC; the server records them and the ack lag stays small.
+#[test]
+fn client_acks_snapshots_over_quic() {
+    use sixm_client::interp::SnapshotBuffer;
+    use sixm_server::net::NetLimits;
+
+    let cert = dev_cert();
+    let cfg = ServerConfig {
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        auth: AuthPolicy::dev_token(TOKEN).unwrap(),
+        ..ServerConfig::default()
+    };
+    let limits = SessionLimits::default();
+    let net = NetLimits {
+        metrics_interval: Duration::from_millis(200),
+        ..NetLimits::for_server(&cfg, &limits)
+    };
+    let identity = TlsIdentity {
+        chain: vec![cert.cert.clone()],
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key.clone())),
+    };
+    let server = RunningServer::start_with(cfg, limits, net, identity).unwrap();
+    let ccfg = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    let metrics = rt.block_on(async {
+        let mut c = connect(&ccfg).await.unwrap();
+        let mut buf = SnapshotBuffer::new(64);
+        let mut rejected = 0;
+        let start = tokio::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(800) {
+            let (snap, _) = c.raw.recv_snapshot(&mut rejected).await.unwrap();
+            buf.insert(&snap);
+            c.raw.send_ack(&buf.ack().unwrap()).unwrap();
+        }
+        let m = server.metrics();
+        c.raw.close().await;
+        m
+    });
+    drop(rt);
+    let state = server.shutdown().unwrap();
+    let (mean, max) = metrics.ack_lag.expect("server recorded acks");
+    // Loopback: the ack for tick N arrives within a few ticks.
+    assert!(max <= 5 && mean <= 3.0, "ack lag mean {mean}, max {max}");
+    assert_eq!(state.rejections(), 0, "valid acks are never rejected");
+}

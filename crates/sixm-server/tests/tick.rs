@@ -453,3 +453,138 @@ mod aoi {
         assert!(s.snapshot_truncations() > before);
     }
 }
+
+mod snapshot_ack {
+    use super::*;
+    use sixm_proto::SnapshotAck;
+
+    fn ack_bytes(last_tick: u64, history: u32) -> Vec<u8> {
+        let mut buf = [0u8; 32];
+        let n = encode_frame(&SnapshotAck { last_tick, history }, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    /// Joined session that has been sent snapshots up to the returned tick.
+    fn active(s: &mut Server, now: Instant) -> (SessionId, u64) {
+        let id = join(s, now);
+        s.tick();
+        s.tick();
+        let _ = s.take_outgoing();
+        let sent = s.session(id).unwrap().last_sent_tick.unwrap();
+        (id, sent)
+    }
+
+    #[test]
+    fn valid_ack_is_recorded_and_lag_reported() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let (id, sent) = active(&mut s, now);
+        assert_eq!(s.ack_lag(id), None);
+        assert_eq!(
+            s.receive(id, Channel::Datagram, &ack_bytes(sent, 0b1), now),
+            ReceiveOutcome::Accepted
+        );
+        s.tick();
+        let acked = s.session(id).unwrap().acked.unwrap();
+        assert_eq!((acked.last_tick, acked.history), (sent, 0b1));
+        assert_eq!(s.ack_lag(id), Some(1), "one more snapshot sent since");
+    }
+
+    #[test]
+    fn ack_before_joining_is_rejected() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = join(&mut s, now); // Joining, nothing sent yet
+        assert!(matches!(
+            s.receive(id, Channel::Datagram, &ack_bytes(0, 0), now),
+            ReceiveOutcome::Rejected(Rejection::NotAllowedInState { .. })
+        ));
+    }
+
+    #[test]
+    fn ack_for_unsent_tick_is_a_violation() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let (id, sent) = active(&mut s, now);
+        assert_eq!(
+            s.receive(id, Channel::Datagram, &ack_bytes(sent + 1, 0), now),
+            ReceiveOutcome::Rejected(Rejection::AckForUnsentTick)
+        );
+        assert_eq!(
+            s.receive(id, Channel::Datagram, &ack_bytes(u64::MAX, 0), now),
+            ReceiveOutcome::Rejected(Rejection::AckForUnsentTick)
+        );
+        assert_eq!(s.session(id).unwrap().violations, 2);
+        s.tick();
+        assert_eq!(s.session(id).unwrap().acked, None);
+    }
+
+    #[test]
+    fn reordered_and_replayed_acks_are_harmless() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let (id, sent) = active(&mut s, now);
+        for ack in [
+            ack_bytes(sent, 0),
+            ack_bytes(sent - 1, 0),
+            ack_bytes(sent, 0),
+        ] {
+            assert_eq!(
+                s.receive(id, Channel::Datagram, &ack, now),
+                ReceiveOutcome::Accepted
+            );
+        }
+        s.tick();
+        let session = s.session(id).unwrap();
+        assert_eq!(session.acked.unwrap().last_tick, sent);
+        assert_eq!(session.violations, 0, "stale acks are not violations");
+    }
+
+    #[test]
+    fn ack_rate_is_limited() {
+        let now = Instant::now();
+        let limits = SessionLimits {
+            ack_rate_per_sec: 10,
+            ack_burst: 5,
+            ..SessionLimits::default()
+        };
+        let mut s = Server::new(config(4), limits, 16);
+        let (id, sent) = active(&mut s, now);
+        let outcomes: Vec<_> = (0..6)
+            .map(|_| s.receive(id, Channel::Datagram, &ack_bytes(sent, 0), now))
+            .collect();
+        assert!(outcomes[..5].iter().all(|o| *o == ReceiveOutcome::Accepted));
+        assert_eq!(
+            outcomes[5],
+            ReceiveOutcome::Rejected(Rejection::AckRateLimited)
+        );
+        // Over-budget datagrams are dropped, not counted as violations.
+        assert_eq!(s.session(id).unwrap().violations, 0);
+        assert_eq!(s.datagram_drops(), 1);
+    }
+
+    #[test]
+    fn malformed_acks_are_rejected() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let (id, sent) = active(&mut s, now);
+        let good = ack_bytes(sent, 0);
+        // Wrong channel, truncated, trailing byte.
+        assert!(matches!(
+            s.receive(id, Channel::Stream, &good, now),
+            ReceiveOutcome::Rejected(Rejection::Proto(_))
+        ));
+        assert!(matches!(
+            s.receive(id, Channel::Datagram, &good[..good.len() - 1], now),
+            ReceiveOutcome::Rejected(Rejection::Proto(_))
+        ));
+        let mut long = good.clone();
+        long.push(0);
+        assert!(matches!(
+            s.receive(id, Channel::Datagram, &long, now),
+            ReceiveOutcome::Rejected(Rejection::Proto(_))
+        ));
+        s.tick();
+        assert_eq!(s.session(id).unwrap().acked, None);
+    }
+}

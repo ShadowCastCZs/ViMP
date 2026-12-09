@@ -11,6 +11,8 @@
 compile_error!("the `dev-insecure` feature must not be enabled in release builds");
 
 pub mod auth;
+#[cfg(feature = "dev-insecure")]
+pub mod bench_world;
 pub mod config;
 pub mod entity;
 pub mod metrics;

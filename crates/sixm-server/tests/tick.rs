@@ -324,3 +324,132 @@ fn snapshot_splits_into_datagram_parts() {
     assert_eq!(out.len(), 60 * 2);
     assert_eq!(s.snapshot_truncations(), 0);
 }
+
+mod aoi {
+    use super::*;
+    use sixm_proto::{Direction, Snapshot, decode_frame};
+    use sixm_server::entity::EntityId;
+
+    fn aoi_server(max_clients: u16, radius: f32) -> Server {
+        let cfg = ServerConfig {
+            aoi_radius_m: radius,
+            ..config(max_clients)
+        };
+        Server::new(cfg, SessionLimits::default(), 4096)
+    }
+
+    /// Joins `n` sessions (respecting the pending-handshake cap) and returns
+    /// them with their entities.
+    fn join_many(s: &mut Server, n: usize) -> Vec<(SessionId, EntityId)> {
+        let now = Instant::now();
+        let mut ids = Vec::new();
+        while ids.len() < n {
+            for _ in 0..(n - ids.len()).min(16) {
+                ids.push(join(s, now));
+            }
+            s.tick();
+        }
+        let _ = s.take_outgoing();
+        ids.into_iter()
+            .map(|id| (id, s.session(id).unwrap().entity.unwrap()))
+            .collect()
+    }
+
+    /// Entities each session receives in the next tick, in snapshot order.
+    fn views(s: &mut Server) -> std::collections::HashMap<SessionId, Vec<(u32, u32)>> {
+        s.tick();
+        let mut out: std::collections::HashMap<SessionId, Vec<(u32, u32)>> = Default::default();
+        for o in s.take_outgoing() {
+            if o.channel != Channel::Datagram {
+                continue;
+            }
+            let frame =
+                decode_frame(&o.frame, Channel::Datagram, Direction::ServerToClient).unwrap();
+            let snap = frame.decode::<Snapshot>().unwrap();
+            out.entry(o.session).or_default().extend(
+                snap.entities
+                    .as_slice()
+                    .iter()
+                    .map(|e| (e.entity_index, e.entity_generation)),
+            );
+        }
+        out
+    }
+
+    fn key(e: EntityId) -> (u32, u32) {
+        (e.index, e.generation)
+    }
+
+    /// ROADMAP Úloha 1, krok 6: a position change replicates only to clients
+    /// whose area of interest contains the entity.
+    #[test]
+    fn position_change_replicates_only_within_radius() {
+        let mut s = aoi_server(8, 150.0);
+        let ids = join_many(&mut s, 3);
+        let [(a, ea), (b, eb), (c, ec)] = [ids[0], ids[1], ids[2]];
+        assert!(s.set_entity_position(ea, [0.0, 0.0, 0.0]));
+        assert!(s.set_entity_position(eb, [150.0, 0.0, 0.0])); // exactly on the edge
+        assert!(s.set_entity_position(ec, [0.0, 0.0, 1000.0]));
+
+        let v = views(&mut s);
+        assert_eq!(v[&a], vec![key(ea), key(eb)]);
+        assert_eq!(v[&b], vec![key(eb), key(ea)]);
+        assert_eq!(v[&c], vec![key(ec)], "far client sees only itself");
+
+        // C moves next to A: now A and B see it, C sees them.
+        assert!(s.set_entity_position(ec, [0.0, 0.0, 50.0]));
+        // B leaves A's area.
+        assert!(s.set_entity_position(eb, [150.1, 0.0, 0.0]));
+        let mut v = views(&mut s);
+        for list in v.values_mut() {
+            list[1..].sort_unstable();
+        }
+        assert_eq!(v[&a], vec![key(ea), key(ec)]);
+        // B (150.1, 0, 0) and C (0, 0, 50) are ~158 m apart: B sees nobody.
+        assert_eq!(v[&b], vec![key(eb)]);
+        assert_eq!(v[&c], vec![key(ec), key(ea)]);
+    }
+
+    #[test]
+    fn rejects_invalid_positions() {
+        let mut s = aoi_server(4, 150.0);
+        let ids = join_many(&mut s, 1);
+        let e = ids[0].1;
+        for bad in [f32::NAN, f32::INFINITY, sixm_proto::MAX_COORD * 2.0] {
+            assert!(!s.set_entity_position(e, [bad, 0.0, 0.0]));
+        }
+        assert_eq!(s.entity(e).unwrap().position, [0.0; 3]);
+        let gone = EntityId {
+            index: 999,
+            generation: 0,
+        };
+        assert!(!s.set_entity_position(gone, [1.0, 0.0, 0.0]));
+    }
+
+    /// More visible entities than one snapshot carries: own entity first,
+    /// then the nearest ones; the truncation is counted.
+    #[test]
+    fn crowded_view_keeps_nearest() {
+        let max = Snapshot::MAX_ENTITIES * usize::from(Snapshot::MAX_PARTS);
+        let n = max + 32;
+        let mut s = aoi_server(1024, 10_000.0);
+        let ids = join_many(&mut s, n);
+        // Observer is the last joined entity, everyone else on a line.
+        let (observer, own) = ids[n - 1];
+        for (i, (_, e)) in ids.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let x = if *e == own { 0.0 } else { (i + 1) as f32 };
+            assert!(s.set_entity_position(*e, [x, 0.0, 0.0]));
+        }
+        let before = s.snapshot_truncations();
+        let v = views(&mut s);
+        let seen = &v[&observer];
+        assert_eq!(seen.len(), max);
+        assert_eq!(seen[0], key(own));
+        let expected: std::collections::HashSet<_> =
+            ids[..max - 1].iter().map(|(_, e)| key(*e)).collect();
+        let got: std::collections::HashSet<_> = seen[1..].iter().copied().collect();
+        assert_eq!(got, expected, "the nearest entities are kept");
+        assert!(s.snapshot_truncations() > before);
+    }
+}

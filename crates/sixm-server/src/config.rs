@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::auth::AuthPolicy;
 
 /// Validated server configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// UDP address for QUIC. Must be loopback (see module docs).
     pub bind: SocketAddr,
@@ -24,15 +24,24 @@ pub struct ServerConfig {
     pub cert_path: Option<PathBuf>,
     /// TLS private key (PEM) for QUIC. Never logged.
     pub key_path: Option<PathBuf>,
+    /// Area of interest: a client receives entities within this distance
+    /// (metres) of its own entity. Radius only; grid comes in M5. 🧪
+    pub aoi_radius_m: f32,
+    /// Benchmark world (`dev-insecure` only): spread entities over a square
+    /// of this side (metres) and move them on circles. `None` = off.
+    pub bench_area_m: Option<f32>,
 }
 
 impl ServerConfig {
     pub const DEFAULT_PORT: u16 = 7777;
     pub const TICK_RATE_RANGE: (u16, u16) = (1, 128);
     pub const MAX_CLIENTS_RANGE: (u16, u16) = (1, 1024);
+    pub const AOI_RADIUS_RANGE: (f32, f32) = (1.0, 10_000.0);
+    pub const BENCH_AREA_RANGE: (f32, f32) = (1.0, 100_000.0);
 
     /// Defaults overridden by `SIXM_BIND`, `SIXM_TICK_RATE`, `SIXM_MAX_CLIENTS`,
-    /// `SIXM_CERT`, `SIXM_KEY` and (only with `dev-insecure`) `SIXM_DEV_TOKEN`.
+    /// `SIXM_CERT`, `SIXM_KEY`, `SIXM_AOI_RADIUS` and (only with `dev-insecure`)
+    /// `SIXM_DEV_TOKEN` and `SIXM_BENCH_AREA`.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
@@ -58,6 +67,19 @@ impl ServerConfig {
                 .parse()
                 .map_err(|_| ConfigError::Parse("SIXM_MAX_CLIENTS"))?;
         }
+        if let Some(v) = lookup("SIXM_AOI_RADIUS") {
+            cfg.aoi_radius_m = v
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError::Parse("SIXM_AOI_RADIUS"))?;
+        }
+        if let Some(v) = lookup("SIXM_BENCH_AREA") {
+            let area = v
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError::Parse("SIXM_BENCH_AREA"))?;
+            cfg.bench_area_m = Some(area);
+        }
         cfg.cert_path = lookup("SIXM_CERT").map(PathBuf::from);
         cfg.key_path = lookup("SIXM_KEY").map(PathBuf::from);
         if let Some(token) = lookup("SIXM_DEV_TOKEN") {
@@ -80,6 +102,20 @@ impl ServerConfig {
         if !(lo..=hi).contains(&self.max_clients) {
             return Err(ConfigError::OutOfRange("max_clients"));
         }
+        // `contains` is false for NaN, so non-finite values fail closed.
+        let (lo, hi) = Self::AOI_RADIUS_RANGE;
+        if !(lo..=hi).contains(&self.aoi_radius_m) {
+            return Err(ConfigError::OutOfRange("aoi_radius_m"));
+        }
+        if let Some(area) = self.bench_area_m {
+            if !cfg!(feature = "dev-insecure") {
+                return Err(ConfigError::DevInsecureNotBuilt);
+            }
+            let (lo, hi) = Self::BENCH_AREA_RANGE;
+            if !(lo..=hi).contains(&area) {
+                return Err(ConfigError::OutOfRange("bench_area_m"));
+            }
+        }
         Ok(())
     }
 }
@@ -93,6 +129,8 @@ impl Default for ServerConfig {
             auth: AuthPolicy::DenyAll,
             cert_path: None,
             key_path: None,
+            aoi_radius_m: 150.0,
+            bench_area_m: None,
         }
     }
 }
@@ -129,7 +167,7 @@ impl fmt::Display for ConfigError {
             ),
             Self::DevInsecureNotBuilt => write!(
                 f,
-                "SIXM_DEV_TOKEN set, but the server was built without the dev-insecure feature"
+                "SIXM_DEV_TOKEN or SIXM_BENCH_AREA set, but the server was built without the dev-insecure feature"
             ),
         }
     }
@@ -217,6 +255,43 @@ mod tests {
         assert_eq!(
             load(&[("SIXM_DEV_TOKEN", "short")]),
             Err(ConfigError::OutOfRange("SIXM_DEV_TOKEN"))
+        );
+    }
+
+    #[test]
+    fn aoi_radius_is_validated() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let cfg = ServerConfig::from_lookup(env(&[("SIXM_AOI_RADIUS", "80")])).unwrap();
+        assert_eq!(cfg.aoi_radius_m, 80.0);
+        for bad in ["0", "-5", "NaN", "inf", "1e9"] {
+            let pairs: &'static [(&'static str, &'static str)] =
+                Box::leak(Box::new([("SIXM_AOI_RADIUS", bad)]));
+            assert_eq!(
+                ServerConfig::from_lookup(env(pairs)),
+                Err(ConfigError::OutOfRange("aoi_radius_m")),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            ServerConfig::from_lookup(env(&[("SIXM_AOI_RADIUS", "far")])),
+            Err(ConfigError::Parse("SIXM_AOI_RADIUS"))
+        );
+    }
+
+    #[cfg(not(feature = "dev-insecure"))]
+    #[test]
+    fn bench_world_needs_dev_insecure() {
+        let lookup = |k: &str| (k == "SIXM_BENCH_AREA").then(|| "500".to_owned());
+        assert_eq!(
+            ServerConfig::from_lookup(lookup),
+            Err(ConfigError::DevInsecureNotBuilt)
         );
     }
 }

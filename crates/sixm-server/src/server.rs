@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME};
 use sixm_proto::{
-    BoundedVec, Channel, Disconnect, EntityState, Message, PROTOCOL_VERSION, Snapshot, Welcome,
-    encode_frame,
+    BoundedVec, Channel, Disconnect, EntityState, MAX_COORD, Message, PROTOCOL_VERSION, Snapshot,
+    Welcome, encode_frame,
 };
 
 use crate::config::ServerConfig;
@@ -76,10 +76,16 @@ pub struct Server {
     rejections: u64,
     outgoing: Vec<Outbound>,
     snapshot_truncations: u64,
+    #[cfg(feature = "dev-insecure")]
+    bench: Option<crate::bench_world::BenchWorld>,
 }
 
 impl Server {
     pub fn new(cfg: ServerConfig, limits: SessionLimits, max_entities: u32) -> Self {
+        #[cfg(feature = "dev-insecure")]
+        let bench = cfg
+            .bench_area_m
+            .map(|area| crate::bench_world::BenchWorld::new(area, cfg.tick_rate_hz));
         Self {
             cfg,
             limits,
@@ -92,6 +98,8 @@ impl Server {
             rejections: 0,
             outgoing: Vec::new(),
             snapshot_truncations: 0,
+            #[cfg(feature = "dev-insecure")]
+            bench,
         }
     }
 
@@ -218,6 +226,8 @@ impl Server {
         }
 
         let disconnected = self.reap_sessions();
+        #[cfg(feature = "dev-insecure")]
+        self.move_bench_entities();
         self.push_snapshots();
 
         let duration = start.elapsed();
@@ -265,69 +275,92 @@ impl Server {
         closing
     }
 
-    /// Encodes this tick's snapshot once and queues it for every active
-    /// session. Full state of all entities for now; AOI filtering is krok 6,
-    /// byte budget and priorities are M5.
+    /// Queues a snapshot for every active session with the entities within
+    /// `aoi_radius_m` of its own entity (own entity first, then by distance
+    /// when the snapshot would exceed `MAX_PARTS` datagrams). O(sessions ×
+    /// entities); a spatial grid replaces the scan in M5.
     fn push_snapshots(&mut self) {
-        let receivers: Vec<SessionId> = self
+        let receivers: Vec<(SessionId, EntityId)> = self
             .sessions
             .values()
             .filter(|s| s.state == SessionState::Active)
-            .map(|s| s.id)
+            .filter_map(|s| s.entity.map(|e| (s.id, e)))
             .collect();
         if receivers.is_empty() {
             return;
         }
-        let max_entities = Snapshot::MAX_ENTITIES.saturating_mul(usize::from(Snapshot::MAX_PARTS));
-        let states: Vec<EntityState> = self
+        let all: Vec<EntityState> = self
             .world
             .iter()
-            .take(max_entities)
             .map(|(id, e)| EntityState {
                 entity_index: id.index,
                 entity_generation: id.generation,
                 position: e.position,
             })
             .collect();
-        if self.world.len() > max_entities {
-            self.snapshot_truncations = self.snapshot_truncations.saturating_add(1);
-        }
-        let chunks: Vec<&[EntityState]> = if states.is_empty() {
-            vec![&[]]
-        } else {
-            states.chunks(Snapshot::MAX_ENTITIES).collect()
-        };
-        let Ok(part_count) = u8::try_from(chunks.len()) else {
-            return;
-        };
-        let mut frames = Vec::with_capacity(chunks.len());
-        for (part, chunk) in (0u8..).zip(chunks) {
-            let Ok(entities) = BoundedVec::try_from(chunk.to_vec()) else {
+        let radius_sq = f64::from(self.cfg.aoi_radius_m).powi(2);
+        let max_entities = Snapshot::MAX_ENTITIES.saturating_mul(usize::from(Snapshot::MAX_PARTS));
+        for (session, own) in receivers {
+            let Some(center) = self.world.get(own).map(|e| e.position) else {
                 continue;
             };
-            let msg = Snapshot {
-                server_tick: self.tick,
-                part,
-                part_count,
-                entities,
+            let is_own = |s: &EntityState| {
+                s.entity_index == own.index && s.entity_generation == own.generation
             };
-            let mut buf = vec![0u8; MAX_DATAGRAM_FRAME];
-            match encode_frame(&msg, &mut buf) {
-                Ok(len) => {
-                    buf.truncate(len);
-                    frames.push(buf);
-                }
-                Err(err) => tracing::error!(%err, "failed to encode snapshot"),
+            let mut visible: Vec<(f64, EntityState)> = all
+                .iter()
+                .map(|s| (distance_sq(center, s.position), *s))
+                .filter(|(d, s)| is_own(s) || *d <= radius_sq)
+                .collect();
+            if visible.len() > max_entities {
+                self.snapshot_truncations = self.snapshot_truncations.saturating_add(1);
+                visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                visible.truncate(max_entities);
             }
-        }
-        for session in receivers {
-            for frame in &frames {
+            // Own entity first so it survives any later per-part loss logic.
+            if let Some(pos) = visible.iter().position(|(_, s)| is_own(s)) {
+                visible.swap(0, pos);
+            }
+            let states: Vec<EntityState> = visible.into_iter().map(|(_, s)| s).collect();
+            for frame in encode_snapshot(self.tick, &states) {
                 self.outgoing.push(Outbound {
                     session,
                     channel: Channel::Datagram,
-                    frame: frame.clone(),
+                    frame,
                 });
             }
+        }
+    }
+
+    #[cfg(feature = "dev-insecure")]
+    fn move_bench_entities(&mut self) {
+        let Some(bench) = self.bench else {
+            return;
+        };
+        let ids: Vec<EntityId> = self.world.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            let pos = bench.position(id.index, self.tick);
+            self.set_entity_position(id, pos);
+        }
+    }
+
+    /// Server-side simulation only (no client path leads here; clients send
+    /// inputs through the validation layer). Rejects positions the protocol
+    /// would refuse to encode. Returns `false` for an unknown entity or an
+    /// invalid position.
+    pub fn set_entity_position(&mut self, id: EntityId, position: [f32; 3]) -> bool {
+        if !position
+            .iter()
+            .all(|c| c.is_finite() && c.abs() <= MAX_COORD)
+        {
+            return false;
+        }
+        match self.world.get_mut(id) {
+            Some(e) => {
+                e.position = position;
+                true
+            }
+            None => false,
         }
     }
 
@@ -390,6 +423,47 @@ fn push_frame<M: Message>(out: &mut Vec<Outbound>, session: SessionId, channel: 
         }
         Err(err) => tracing::error!(%session, %err, "failed to encode server message"),
     }
+}
+
+fn distance_sq(a: [f32; 3], b: [f32; 3]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+        .sum()
+}
+
+/// Splits one session's snapshot into datagram-sized parts (at least one,
+/// so an empty view still advances the client's clock).
+fn encode_snapshot(tick: u64, states: &[EntityState]) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[EntityState]> = if states.is_empty() {
+        vec![&[]]
+    } else {
+        states.chunks(Snapshot::MAX_ENTITIES).collect()
+    };
+    let Ok(part_count) = u8::try_from(chunks.len()) else {
+        return Vec::new();
+    };
+    let mut frames = Vec::with_capacity(chunks.len());
+    for (part, chunk) in (0u8..).zip(chunks) {
+        let Ok(entities) = BoundedVec::try_from(chunk.to_vec()) else {
+            continue;
+        };
+        let msg = Snapshot {
+            server_tick: tick,
+            part,
+            part_count,
+            entities,
+        };
+        let mut buf = vec![0u8; MAX_DATAGRAM_FRAME];
+        match encode_frame(&msg, &mut buf) {
+            Ok(len) => {
+                buf.truncate(len);
+                frames.push(buf);
+            }
+            Err(err) => tracing::error!(%err, "failed to encode snapshot"),
+        }
+    }
+    frames
 }
 
 /// Applies one validated command. The only place commands change the world.

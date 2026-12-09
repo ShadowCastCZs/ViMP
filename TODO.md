@@ -2,11 +2,11 @@
 (max ~30 řádků; hotové smaž nebo sbal)
 
 ## Teď (M0 / Úloha 1)
-- [ ] Krok 6: AOI poloměr – při 64 klientech 28,5 kB/s down > rozpočet 20 kB/s
+- [ ] Krok 7: bezpečnostní testy (chybný/neúplný/příliš velký paket), fuzz target dekodéru
+- [ ] M5: grid místo O(n²) průchodu AOI; delty + kvantizace (64 klientů v jednom bodě = 28,5 kB/s > 20 kB/s)
 - [ ] Skill `bench-report`: upravit na profil `perf` a řádek `METRICS` (změna konfigurace agenta – potvrdí uživatel)
 - [ ] Profil `perf` + `dev-insecure` není release, ale binárka s test tokenem nesmí na veřejný server (SECURITY §3)
 - [ ] Ověřit zpoždění interpolace (4 ticky) na skutečné síti při spiku; upravit ARCHITECTURE §4
-- [ ] Snapshoty: AOI (krok 6), rozpočet bajtů, priority a delty (M5); nad 768 entit se zbytek nereplikuje
 - [ ] Rate limit nových spojení podle IP a ochrana proti opakovanému handshaku (SECURITY §8, P1); lifecycle události se v ticku zpracují bez stropu
 - [ ] Regresní test timeoutu zápisu (klient nečte stream) – snapshoty jdou datagramy, stream nese jen `Welcome`/`Disconnect`, zatím nejde vyvolat
 - [ ] Rozhodnout crypto backend `ring` vs. `aws-lc-rs` (ROADMAP › Rozhodnutí)
@@ -22,6 +22,7 @@
 | Zkratka | Odstraní milník |
 |---|---|
 | Test token místo autentizace (`dev-insecure`, `auth::AuthPolicy::DevToken`, env `SIXM_DEV_TOKEN`) | M8 |
+| Benchmarkový svět (`dev-insecure`, `bench_world`, env `SIXM_BENCH_AREA`) – server hýbe entitami | M7 (nahradí zátěžové testy se skutečnými vstupy) |
 
 Každá zkratka za `dev-insecure` se sem zapíše hned při vzniku s odkazem na milník, který ji odstraní.
 

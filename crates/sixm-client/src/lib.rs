@@ -5,6 +5,8 @@
 //! bounded decoder as on the server and never trusted beyond their checks.
 #![forbid(unsafe_code)]
 
+pub mod interp;
+
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -16,7 +18,7 @@ use rustls_pki_types::CertificateDer;
 use sixm_proto::frame::{StreamBuffer, encode_stream_frame};
 use sixm_proto::{
     BoundedString, Channel, Direction, Disconnect, DisconnectCode, Hello, MessageType,
-    PROTOCOL_VERSION, ProtoError, Welcome, decode_frame,
+    PROTOCOL_VERSION, ProtoError, Snapshot, Welcome, decode_frame,
 };
 
 /// Must match the server's ALPN.
@@ -201,6 +203,26 @@ impl RawConnection {
                     self.reassembly.push(chunk).map_err(ClientError::Protocol)?;
                 }
                 Ok(None) | Err(_) => return Err(ClientError::Closed),
+            }
+        }
+    }
+
+    /// Next server datagram as a validated `Snapshot` part. Datagrams that
+    /// fail validation are skipped (counted in `rejected`), never trusted.
+    pub async fn recv_snapshot(
+        &mut self,
+        rejected: &mut u64,
+    ) -> Result<(Snapshot, usize), ClientError> {
+        loop {
+            let datagram = tokio::time::timeout(self.timeout, self.connection.read_datagram())
+                .await
+                .map_err(|_| ClientError::Timeout)?
+                .map_err(|_| ClientError::Closed)?;
+            let decoded = decode_frame(&datagram, Channel::Datagram, Direction::ServerToClient)
+                .and_then(|frame| frame.decode::<Snapshot>());
+            match decoded {
+                Ok(snapshot) => return Ok((snapshot, datagram.len())),
+                Err(_) => *rejected = rejected.saturating_add(1),
             }
         }
     }

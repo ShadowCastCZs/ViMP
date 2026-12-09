@@ -125,9 +125,51 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
             pct(99),
             times.last().copied().unwrap_or_default()
         );
-        for conn in connections {
-            conn.raw.close().await;
+        // Receive snapshots on every connection for a measurement window.
+        let window = Duration::from_secs(
+            std::env::var("SIXM_SIM_SECONDS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3)
+                .clamp(1, 600),
+        );
+        let mut receivers = Vec::with_capacity(connections.len());
+        for mut conn in connections {
+            receivers.push(tokio::spawn(async move {
+                let start = Instant::now();
+                let (mut count, mut bytes, mut rejected) = (0u64, 0u64, 0u64);
+                while start.elapsed() < window {
+                    match conn.raw.recv_snapshot(&mut rejected).await {
+                        Ok((_, len)) => {
+                            count = count.saturating_add(1);
+                            bytes = bytes.saturating_add(len as u64);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                conn.raw.close().await;
+                (count, bytes, rejected)
+            }));
         }
+        let (mut total_count, mut total_bytes, mut total_rejected) = (0u64, 0u64, 0u64);
+        let mut per_client_bps = Vec::with_capacity(receivers.len());
+        for r in receivers {
+            if let Ok((c, b, rej)) = r.await {
+                total_count = total_count.saturating_add(c);
+                total_bytes = total_bytes.saturating_add(b);
+                total_rejected = total_rejected.saturating_add(rej);
+                per_client_bps.push(b / window.as_secs().max(1));
+            }
+        }
+        per_client_bps.sort_unstable();
+        let secs = window.as_secs().max(1);
+        let n = (per_client_bps.len() as u64).max(1);
+        println!(
+            "snapshots over {secs} s: {} datagrams/s per client, payload B/s per client avg {} / max {}, rejected {total_rejected}",
+            total_count / secs / n,
+            total_bytes / secs / n,
+            per_client_bps.last().copied().unwrap_or_default()
+        );
         if failures == 0 {
             Ok(())
         } else {

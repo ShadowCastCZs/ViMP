@@ -8,8 +8,11 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use sixm_proto::frame::MAX_STREAM_FRAME;
-use sixm_proto::{Channel, Disconnect, Message, PROTOCOL_VERSION, Welcome, encode_frame};
+use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME};
+use sixm_proto::{
+    BoundedVec, Channel, Disconnect, EntityState, Message, PROTOCOL_VERSION, Snapshot, Welcome,
+    encode_frame,
+};
 
 use crate::config::ServerConfig;
 use crate::entity::{EntityId, EntityRegistry};
@@ -42,11 +45,12 @@ pub enum ReceiveOutcome {
     UnknownSession,
 }
 
-/// A frame the network layer must send on the session's reliable stream
-/// (without the stream length prefix).
+/// A frame the network layer must send to a session: on the reliable stream
+/// (without the length prefix) or as a datagram.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outbound {
     pub session: SessionId,
+    pub channel: Channel,
     pub frame: Vec<u8>,
 }
 
@@ -71,6 +75,7 @@ pub struct Server {
     overruns: u64,
     rejections: u64,
     outgoing: Vec<Outbound>,
+    snapshot_truncations: u64,
 }
 
 impl Server {
@@ -86,6 +91,7 @@ impl Server {
             overruns: 0,
             rejections: 0,
             outgoing: Vec::new(),
+            snapshot_truncations: 0,
         }
     }
 
@@ -199,7 +205,7 @@ impl Server {
                     break;
                 };
                 if let Some(welcome) = apply(&mut self.world, session, cmd, ctx) {
-                    push_frame(&mut self.outgoing, session.id, &welcome);
+                    push_frame(&mut self.outgoing, session.id, Channel::Stream, &welcome);
                 }
             }
         }
@@ -212,6 +218,7 @@ impl Server {
         }
 
         let disconnected = self.reap_sessions();
+        self.push_snapshots();
 
         let duration = start.elapsed();
         let over_budget = duration > self.tick_period();
@@ -240,7 +247,7 @@ impl Server {
                         code,
                         server_protocol_version: PROTOCOL_VERSION,
                     };
-                    push_frame(&mut self.outgoing, id, &msg);
+                    push_frame(&mut self.outgoing, id, Channel::Stream, &msg);
                 }
                 if let Some(entity) = session.entity {
                     self.world.remove(entity);
@@ -256,6 +263,77 @@ impl Server {
             }
         }
         closing
+    }
+
+    /// Encodes this tick's snapshot once and queues it for every active
+    /// session. Full state of all entities for now; AOI filtering is krok 6,
+    /// byte budget and priorities are M5.
+    fn push_snapshots(&mut self) {
+        let receivers: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter(|s| s.state == SessionState::Active)
+            .map(|s| s.id)
+            .collect();
+        if receivers.is_empty() {
+            return;
+        }
+        let max_entities = Snapshot::MAX_ENTITIES.saturating_mul(usize::from(Snapshot::MAX_PARTS));
+        let states: Vec<EntityState> = self
+            .world
+            .iter()
+            .take(max_entities)
+            .map(|(id, e)| EntityState {
+                entity_index: id.index,
+                entity_generation: id.generation,
+                position: e.position,
+            })
+            .collect();
+        if self.world.len() > max_entities {
+            self.snapshot_truncations = self.snapshot_truncations.saturating_add(1);
+        }
+        let chunks: Vec<&[EntityState]> = if states.is_empty() {
+            vec![&[]]
+        } else {
+            states.chunks(Snapshot::MAX_ENTITIES).collect()
+        };
+        let Ok(part_count) = u8::try_from(chunks.len()) else {
+            return;
+        };
+        let mut frames = Vec::with_capacity(chunks.len());
+        for (part, chunk) in (0u8..).zip(chunks) {
+            let Ok(entities) = BoundedVec::try_from(chunk.to_vec()) else {
+                continue;
+            };
+            let msg = Snapshot {
+                server_tick: self.tick,
+                part,
+                part_count,
+                entities,
+            };
+            let mut buf = vec![0u8; MAX_DATAGRAM_FRAME];
+            match encode_frame(&msg, &mut buf) {
+                Ok(len) => {
+                    buf.truncate(len);
+                    frames.push(buf);
+                }
+                Err(err) => tracing::error!(%err, "failed to encode snapshot"),
+            }
+        }
+        for session in receivers {
+            for frame in &frames {
+                self.outgoing.push(Outbound {
+                    session,
+                    channel: Channel::Datagram,
+                    frame: frame.clone(),
+                });
+            }
+        }
+    }
+
+    /// Ticks whose snapshot did not fit `MAX_PARTS` datagrams (M5 budget).
+    pub fn snapshot_truncations(&self) -> u64 {
+        self.snapshot_truncations
     }
 
     pub fn tick_count(&self) -> u64 {
@@ -299,13 +377,14 @@ struct ApplyCtx {
 
 /// Encodes a server message into the outgoing queue. Encoding our own
 /// message can only fail on a bug; it is logged and the frame dropped.
-fn push_frame<M: Message>(out: &mut Vec<Outbound>, session: SessionId, msg: &M) {
+fn push_frame<M: Message>(out: &mut Vec<Outbound>, session: SessionId, channel: Channel, msg: &M) {
     let mut buf = vec![0u8; MAX_STREAM_FRAME];
     match encode_frame(msg, &mut buf) {
         Ok(len) => {
             buf.truncate(len);
             out.push(Outbound {
                 session,
+                channel,
                 frame: buf,
             });
         }

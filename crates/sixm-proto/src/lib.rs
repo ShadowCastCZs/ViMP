@@ -24,9 +24,13 @@ pub mod messages;
 pub use bounded::{BoundedString, BoundedVec};
 pub use error::ProtoError;
 pub use frame::{Channel, Direction, Frame, Message, decode_frame, encode_frame};
-pub use messages::{Disconnect, DisconnectCode, Hello, MessageType, Welcome, peek_hello_version};
+pub use messages::{
+    Disconnect, DisconnectCode, EntityState, Hello, MAX_COORD, MessageType, Snapshot, Welcome,
+    peek_hello_version,
+};
 
 /// Wire protocol version, exchanged in [`Hello`]. Bump on any change of the
 /// wire format (field order, types, message types) until the protocol freeze.
 /// v1: `Hello`. v2: `Hello.auth_token`, `Welcome`, `Disconnect`.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// v3: `Snapshot` (datagram).
+pub const PROTOCOL_VERSION: u16 = 3;

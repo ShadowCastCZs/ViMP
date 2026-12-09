@@ -236,3 +236,96 @@ fn client_rejects_untrusted_certificate() {
     server.shutdown();
     assert!(matches!(result, Err(ClientError::Connect(_))), "{result:?}");
 }
+
+/// Collects snapshot parts until one complete tick is seen; returns its
+/// entity keys and the tick.
+async fn next_full_snapshot(raw: &mut RawConnection) -> (u64, Vec<(u32, u32)>) {
+    use std::collections::BTreeMap;
+    let mut rejected = 0u64;
+    let mut parts: BTreeMap<u64, (u8, Vec<(u32, u32)>)> = BTreeMap::new();
+    loop {
+        let (snap, _) = raw.recv_snapshot(&mut rejected).await.unwrap();
+        let entry = parts.entry(snap.server_tick).or_default();
+        entry.0 += 1;
+        entry.1.extend(
+            snap.entities
+                .as_slice()
+                .iter()
+                .map(|e| (e.entity_index, e.entity_generation)),
+        );
+        if entry.0 == snap.part_count {
+            assert_eq!(rejected, 0);
+            let mut keys = entry.1.clone();
+            keys.sort_unstable();
+            return (snap.server_tick, keys);
+        }
+    }
+}
+
+#[test]
+fn snapshots_replicate_all_entities_and_despawns() {
+    let cert = dev_cert();
+    let server = start(&cert, SessionLimits::default());
+    let cfg = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    rt.block_on(async {
+        let mut a = connect(&cfg).await.unwrap();
+        let b = connect(&cfg).await.unwrap();
+        let key_a = (a.welcome.entity_index, a.welcome.entity_generation);
+        let key_b = (b.welcome.entity_index, b.welcome.entity_generation);
+
+        // Within a few ticks A sees both entities, at a tick after it joined.
+        let mut seen_both = false;
+        for _ in 0..30 {
+            let (tick, keys) = next_full_snapshot(&mut a.raw).await;
+            assert!(tick >= a.welcome.server_tick);
+            assert!(keys.contains(&key_a), "own entity always replicated");
+            if keys.contains(&key_b) {
+                seen_both = true;
+                break;
+            }
+        }
+        assert!(seen_both, "B's entity never reached A");
+
+        // B leaves; its entity disappears from A's snapshots.
+        b.raw.close().await;
+        let mut gone = false;
+        for _ in 0..60 {
+            let (_, keys) = next_full_snapshot(&mut a.raw).await;
+            if !keys.contains(&key_b) {
+                gone = true;
+                break;
+            }
+        }
+        assert!(gone, "despawned entity still replicated");
+        a.raw.close().await;
+    });
+    drop(rt);
+    server.shutdown();
+}
+
+#[test]
+fn snapshot_rate_follows_tick_rate() {
+    let cert = dev_cert();
+    let server = start(&cert, SessionLimits::default());
+    let cfg = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    let (count, bytes) = rt.block_on(async {
+        let mut c = connect(&cfg).await.unwrap();
+        let mut rejected = 0;
+        let start = tokio::time::Instant::now();
+        let (mut count, mut bytes) = (0u32, 0usize);
+        while start.elapsed() < Duration::from_secs(1) {
+            let (_, len) = c.raw.recv_snapshot(&mut rejected).await.unwrap();
+            count += 1;
+            bytes += len;
+        }
+        c.raw.close().await;
+        (count, bytes)
+    });
+    drop(rt);
+    server.shutdown();
+    println!("1 client: {count} snapshots/s, {bytes} B/s (payload incl. type byte)");
+    // 30 Hz tick: allow for loopback scheduling noise.
+    assert!((20..=40).contains(&count), "{count} snapshots in 1 s");
+}

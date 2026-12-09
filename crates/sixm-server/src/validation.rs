@@ -71,7 +71,7 @@ pub fn validate(
         (SessionState::AwaitingHello, MessageType::Hello) => true,
         (SessionState::Joining | SessionState::Active, MessageType::Hello) => false,
         // Server→client types never pass `decode_frame` from a client.
-        (_, MessageType::Welcome | MessageType::Disconnect) => false,
+        (_, MessageType::Welcome | MessageType::Disconnect | MessageType::Snapshot) => false,
     };
     if !allowed {
         return Err(Rejection::NotAllowedInState {
@@ -92,10 +92,12 @@ pub fn validate(
             session.state = SessionState::Joining;
             Ok(Command::Join)
         }
-        MessageType::Welcome | MessageType::Disconnect => Err(Rejection::NotAllowedInState {
-            msg: frame.msg_type,
-            state: session.state,
-        }),
+        MessageType::Welcome | MessageType::Disconnect | MessageType::Snapshot => {
+            Err(Rejection::NotAllowedInState {
+                msg: frame.msg_type,
+                state: session.state,
+            })
+        }
     }
 }
 

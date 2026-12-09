@@ -136,11 +136,18 @@ type ConnId = u64;
 enum Lifecycle {
     Connected {
         conn: ConnId,
-        out: mpsc::Sender<Vec<u8>>,
+        out: mpsc::Sender<OutFrame>,
     },
     Closed {
         conn: ConnId,
     },
+}
+
+/// A frame queued for one connection.
+#[derive(Debug)]
+struct OutFrame {
+    channel: Channel,
+    bytes: Vec<u8>,
 }
 
 struct FrameEvent {
@@ -356,7 +363,7 @@ async fn handle_connection(
             return;
         }
     };
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(net.out_queue);
+    let (out_tx, out_rx) = mpsc::channel::<OutFrame>(net.out_queue);
     if life_tx
         .send(Lifecycle::Connected {
             conn: conn_id,
@@ -376,7 +383,7 @@ async fn handle_connection(
             tokio::select! {
                 code = read_stream(recv, conn_id, &frame_tx, limiter.clone()) => code,
                 code = read_datagrams(&connection, conn_id, &frame_tx, limiter) => code,
-                code = write_stream(send, out_rx) => code,
+                code = write_frames(&connection, send, out_rx) => code,
             }
         }
         Ok(Err(_)) => close_code::NORMAL,
@@ -460,10 +467,26 @@ async fn read_datagrams(
     }
 }
 
-/// Writes frames queued by the tick thread. Ends when the tick thread drops
-/// the sender (session over): finishes the stream and waits for the ack.
-async fn write_stream(mut send: SendStream, mut out_rx: mpsc::Receiver<Vec<u8>>) -> u32 {
-    while let Some(frame) = out_rx.recv().await {
+/// Writes frames queued by the tick thread: stream frames with the length
+/// prefix, datagrams as they are (dropped if QUIC cannot send them now).
+/// Ends when the tick thread drops the sender (session over): finishes the
+/// stream and waits for the ack.
+async fn write_frames(
+    connection: &quinn::Connection,
+    mut send: SendStream,
+    mut out_rx: mpsc::Receiver<OutFrame>,
+) -> u32 {
+    while let Some(OutFrame {
+        channel,
+        bytes: frame,
+    }) = out_rx.recv().await
+    {
+        if channel == Channel::Datagram {
+            if frame.len() <= connection.max_datagram_size().unwrap_or(0) {
+                let _ = connection.send_datagram(frame.into());
+            }
+            continue;
+        }
         let Ok(len) = u16::try_from(frame.len()) else {
             continue;
         };
@@ -493,7 +516,7 @@ fn tick_loop(
     net: NetLimits,
 ) -> Server {
     let mut conn_to_session: HashMap<ConnId, SessionId> = HashMap::new();
-    let mut outs: HashMap<SessionId, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut outs: HashMap<SessionId, mpsc::Sender<OutFrame>> = HashMap::new();
     let period = server.tick_period();
     let mut next = Instant::now();
     let mut last_summary = next;
@@ -557,15 +580,22 @@ fn tick_loop(
 /// their writers flush and close.
 fn dispatch(
     server: &mut Server,
-    outs: &mut HashMap<SessionId, mpsc::Sender<Vec<u8>>>,
+    outs: &mut HashMap<SessionId, mpsc::Sender<OutFrame>>,
     conn_to_session: &mut HashMap<ConnId, SessionId>,
     report: &TickReport,
 ) {
     for out in server.take_outgoing() {
-        if let Some(tx) = outs.get(&out.session)
-            && tx.try_send(out.frame).is_err()
-        {
-            // Client does not read: end the session instead of buffering.
+        let Some(tx) = outs.get(&out.session) else {
+            continue;
+        };
+        let channel = out.channel;
+        let sent = tx.try_send(OutFrame {
+            channel,
+            bytes: out.frame,
+        });
+        // A full queue drops a datagram (newer state follows next tick) but
+        // ends the session for a stream frame instead of buffering forever.
+        if sent.is_err() && channel == Channel::Stream {
             server.disconnect(out.session, DisconnectReason::Overloaded);
         }
     }
@@ -575,7 +605,7 @@ fn dispatch(
     }
 }
 
-fn refuse(out: &mpsc::Sender<Vec<u8>>, code: DisconnectCode) {
+fn refuse(out: &mpsc::Sender<OutFrame>, code: DisconnectCode) {
     let msg = Disconnect {
         code,
         server_protocol_version: PROTOCOL_VERSION,
@@ -584,7 +614,10 @@ fn refuse(out: &mpsc::Sender<Vec<u8>>, code: DisconnectCode) {
     if let Ok(len) = encode_frame(&msg, &mut buf)
         && let Some(frame) = buf.get(..len)
     {
-        let _ = out.try_send(frame.to_vec());
+        let _ = out.try_send(OutFrame {
+            channel: Channel::Stream,
+            bytes: frame.to_vec(),
+        });
     }
 }
 

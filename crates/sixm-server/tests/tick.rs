@@ -274,3 +274,53 @@ fn pending_handshakes_are_capped() {
     assert_eq!(s.session_count(), 0);
     assert!(s.connect(now).is_ok());
 }
+
+/// More entities than fit one datagram: the snapshot is split into parts,
+/// each within the datagram limit, together carrying every entity once.
+#[test]
+fn snapshot_splits_into_datagram_parts() {
+    use sixm_proto::frame::MAX_DATAGRAM_FRAME;
+    use sixm_proto::{Direction, Snapshot, decode_frame};
+
+    let now = Instant::now();
+    let mut s = server(64, 64);
+    let mut ids = Vec::new();
+    for _ in 0..6 {
+        for _ in 0..10 {
+            ids.push(join(&mut s, now));
+        }
+        s.tick();
+    }
+    let _ = s.take_outgoing();
+    s.tick();
+    let out = s.take_outgoing();
+    let first = ids[0];
+    let mut parts = Vec::new();
+    for o in out.iter().filter(|o| o.session == first) {
+        assert_eq!(o.channel, Channel::Datagram);
+        assert!(o.frame.len() <= MAX_DATAGRAM_FRAME);
+        let frame = decode_frame(&o.frame, Channel::Datagram, Direction::ServerToClient).unwrap();
+        parts.push(frame.decode::<Snapshot>().unwrap());
+    }
+    assert_eq!(parts.len(), 2, "60 entities / 48 per part");
+    assert!(
+        parts
+            .iter()
+            .all(|p| p.part_count == 2 && p.server_tick == parts[0].server_tick)
+    );
+    let mut keys: Vec<_> = parts
+        .iter()
+        .flat_map(|p| {
+            p.entities
+                .as_slice()
+                .iter()
+                .map(|e| (e.entity_index, e.entity_generation))
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), 60);
+    // Every active session gets the same number of parts.
+    assert_eq!(out.len(), 60 * 2);
+    assert_eq!(s.snapshot_truncations(), 0);
+}

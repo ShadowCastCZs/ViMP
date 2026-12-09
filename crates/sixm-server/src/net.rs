@@ -15,9 +15,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ use sixm_proto::{Channel, Disconnect, DisconnectCode, PROTOCOL_VERSION, encode_f
 use tokio::sync::mpsc;
 
 use crate::config::ServerConfig;
+use crate::metrics::{LatencySummary, TrafficBudget, TrafficReport, TrafficSample};
 use crate::server::{ConnectError, DEFAULT_MAX_ENTITIES, Server, TickReport};
 use crate::session::{DisconnectReason, SessionId, SessionLimits, TokenBucket};
 
@@ -66,6 +67,8 @@ pub struct NetLimits {
     /// Per-connection frame rate before the tick (2× session rate).
     pub conn_rate_per_sec: u32,
     pub conn_rate_burst: u32,
+    /// How often tick-time and traffic metrics are summarised and logged.
+    pub metrics_interval: Duration,
 }
 
 impl NetLimits {
@@ -79,6 +82,7 @@ impl NetLimits {
             connect_timeout: limits.handshake_timeout,
             conn_rate_per_sec: limits.rate_per_sec.saturating_mul(2),
             conn_rate_burst: limits.rate_burst.saturating_mul(2),
+            metrics_interval: Duration::from_secs(5),
         }
     }
 }
@@ -133,6 +137,59 @@ impl std::error::Error for NetError {}
 
 type ConnId = u64;
 
+/// Latest metrics of a running server, refreshed every
+/// [`NetLimits::metrics_interval`] (ROADMAP Úloha 1, krok 5).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MetricsSnapshot {
+    /// Tick-time summary over the last `TICK_WINDOW` ticks.
+    pub tick: Option<LatencySummary>,
+    pub ticks: u64,
+    pub overruns: u64,
+    pub sessions: usize,
+    pub rejections: u64,
+    /// Per-client traffic over the last full interval.
+    pub traffic: Option<TrafficReport>,
+}
+
+type SharedMetrics = Arc<Mutex<MetricsSnapshot>>;
+
+fn update_metrics(metrics: &SharedMetrics, f: impl FnOnce(&mut MetricsSnapshot)) {
+    let mut guard = metrics.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut guard);
+}
+
+/// Application bytes of one connection (frames, before QUIC).
+#[derive(Debug, Default)]
+struct PayloadCounters {
+    down: AtomicU64,
+    up: AtomicU64,
+}
+
+impl PayloadCounters {
+    fn add(counter: &AtomicU64, bytes: usize) {
+        counter.fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+}
+
+/// Established connections, read by the metrics reporter. Bounded by
+/// `max_connections`; entries are removed when the connection task ends.
+type ConnRegistry = Arc<Mutex<HashMap<ConnId, (quinn::Connection, Arc<PayloadCounters>)>>>;
+
+/// Removes a connection from the registry when its task ends.
+struct RegistryGuard {
+    registry: ConnRegistry,
+    conn: ConnId,
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.conn);
+    }
+}
+
 enum Lifecycle {
     Connected {
         conn: ConnId,
@@ -164,6 +221,7 @@ pub struct RunningServer {
     tick_thread: Option<JoinHandle<Server>>,
     endpoint: Endpoint,
     runtime: Option<tokio::runtime::Runtime>,
+    metrics: SharedMetrics,
 }
 
 impl RunningServer {
@@ -173,8 +231,18 @@ impl RunningServer {
         limits: SessionLimits,
         identity: TlsIdentity,
     ) -> Result<Self, NetError> {
-        cfg.validate().map_err(|e| NetError::Bind(e.to_string()))?;
         let net = NetLimits::for_server(&cfg, &limits);
+        Self::start_with(cfg, limits, net, identity)
+    }
+
+    /// [`Self::start`] with explicit network limits (tests, benchmarks).
+    pub fn start_with(
+        cfg: ServerConfig,
+        limits: SessionLimits,
+        net: NetLimits,
+        identity: TlsIdentity,
+    ) -> Result<Self, NetError> {
+        cfg.validate().map_err(|e| NetError::Bind(e.to_string()))?;
         let server_config = quic_server_config(identity, &net)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -195,13 +263,23 @@ impl RunningServer {
         let (frame_tx, frame_rx) = std_mpsc::sync_channel::<FrameEvent>(net.frame_queue);
         let stop = Arc::new(AtomicBool::new(false));
 
-        runtime.spawn(accept_loop(endpoint.clone(), life_tx, frame_tx, net));
+        let metrics = SharedMetrics::default();
+        let registry = ConnRegistry::default();
+        runtime.spawn(accept_loop(
+            endpoint.clone(),
+            life_tx,
+            frame_tx,
+            net,
+            Arc::clone(&registry),
+        ));
+        runtime.spawn(traffic_reporter(registry, Arc::clone(&metrics), net));
 
         let server = Server::new(cfg, limits, DEFAULT_MAX_ENTITIES);
         let tick_stop = Arc::clone(&stop);
+        let tick_metrics = Arc::clone(&metrics);
         let tick_thread = std::thread::Builder::new()
             .name("sixm-tick".into())
-            .spawn(move || tick_loop(server, life_rx, frame_rx, tick_stop, net))
+            .spawn(move || tick_loop(server, life_rx, frame_rx, tick_stop, net, tick_metrics))
             .map_err(|e| NetError::Runtime(e.to_string()))?;
 
         tracing::info!(%local_addr, "QUIC endpoint listening");
@@ -211,7 +289,16 @@ impl RunningServer {
             tick_thread: Some(tick_thread),
             endpoint,
             runtime: Some(runtime),
+            metrics,
         })
+    }
+
+    /// Latest metrics (tick time, sessions, per-client traffic).
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -302,6 +389,7 @@ async fn accept_loop(
     life_tx: std_mpsc::Sender<Lifecycle>,
     frame_tx: std_mpsc::SyncSender<FrameEvent>,
     net: NetLimits,
+    registry: ConnRegistry,
 ) {
     let next_conn = AtomicU64::new(1);
     let active = Arc::new(AtomicUsize::new(0));
@@ -324,6 +412,7 @@ async fn accept_loop(
             frame_tx.clone(),
             net,
             guard,
+            Arc::clone(&registry),
         ));
     }
 }
@@ -351,6 +440,7 @@ async fn handle_connection(
     frame_tx: std_mpsc::SyncSender<FrameEvent>,
     net: NetLimits,
     _guard: ActiveGuard,
+    registry: ConnRegistry,
 ) {
     let connection = match tokio::time::timeout(net.connect_timeout, incoming).await {
         Ok(Ok(c)) => c,
@@ -362,6 +452,15 @@ async fn handle_connection(
             tracing::debug!(conn = conn_id, "QUIC handshake timed out");
             return;
         }
+    };
+    let counters = Arc::new(PayloadCounters::default());
+    registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(conn_id, (connection.clone(), Arc::clone(&counters)));
+    let _registered = RegistryGuard {
+        registry,
+        conn: conn_id,
     };
     let (out_tx, out_rx) = mpsc::channel::<OutFrame>(net.out_queue);
     if life_tx
@@ -381,9 +480,9 @@ async fn handle_connection(
             let limiter =
                 TokenBucket::new(net.conn_rate_per_sec, net.conn_rate_burst, Instant::now());
             tokio::select! {
-                code = read_stream(recv, conn_id, &frame_tx, limiter.clone()) => code,
-                code = read_datagrams(&connection, conn_id, &frame_tx, limiter) => code,
-                code = write_frames(&connection, send, out_rx) => code,
+                code = read_stream(recv, conn_id, &frame_tx, limiter.clone(), &counters) => code,
+                code = read_datagrams(&connection, conn_id, &frame_tx, limiter, &counters) => code,
+                code = write_frames(&connection, send, out_rx, &counters) => code,
             }
         }
         Ok(Err(_)) => close_code::NORMAL,
@@ -399,6 +498,7 @@ async fn read_stream(
     conn_id: ConnId,
     frame_tx: &std_mpsc::SyncSender<FrameEvent>,
     mut limiter: TokenBucket,
+    counters: &PayloadCounters,
 ) -> u32 {
     let mut reassembly = StreamBuffer::new();
     let mut buf = [0u8; 2048];
@@ -411,6 +511,7 @@ async fn read_stream(
             Ok(Some(n)) => n,
             Ok(None) | Err(_) => return close_code::NORMAL,
         };
+        PayloadCounters::add(&counters.up, n);
         let Some(chunk) = buf.get(..n) else {
             return close_code::PROTOCOL_ERROR;
         };
@@ -451,11 +552,13 @@ async fn read_datagrams(
     conn_id: ConnId,
     frame_tx: &std_mpsc::SyncSender<FrameEvent>,
     mut limiter: TokenBucket,
+    counters: &PayloadCounters,
 ) -> u32 {
     loop {
         let Ok(datagram) = connection.read_datagram().await else {
             return close_code::NORMAL;
         };
+        PayloadCounters::add(&counters.up, datagram.len());
         if datagram.len() > MAX_DATAGRAM_FRAME || !limiter.try_take(Instant::now()) {
             continue;
         }
@@ -475,6 +578,7 @@ async fn write_frames(
     connection: &quinn::Connection,
     mut send: SendStream,
     mut out_rx: mpsc::Receiver<OutFrame>,
+    counters: &PayloadCounters,
 ) -> u32 {
     while let Some(OutFrame {
         channel,
@@ -482,8 +586,11 @@ async fn write_frames(
     }) = out_rx.recv().await
     {
         if channel == Channel::Datagram {
-            if frame.len() <= connection.max_datagram_size().unwrap_or(0) {
-                let _ = connection.send_datagram(frame.into());
+            let len = frame.len();
+            if len <= connection.max_datagram_size().unwrap_or(0)
+                && connection.send_datagram(frame.into()).is_ok()
+            {
+                PayloadCounters::add(&counters.down, len);
             }
             continue;
         }
@@ -496,7 +603,7 @@ async fn write_frames(
         // A client that stops reading must not pin this task (and its
         // connection slot) forever: keep-alives would prevent the idle timeout.
         match tokio::time::timeout(WRITE_TIMEOUT, send.write_all(&wire)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => PayloadCounters::add(&counters.down, wire.len()),
             Ok(Err(_)) => return close_code::NORMAL,
             Err(_) => return close_code::OVERLOADED,
         }
@@ -514,6 +621,7 @@ fn tick_loop(
     frame_rx: std_mpsc::Receiver<FrameEvent>,
     stop: Arc<AtomicBool>,
     net: NetLimits,
+    metrics: SharedMetrics,
 ) -> Server {
     let mut conn_to_session: HashMap<ConnId, SessionId> = HashMap::new();
     let mut outs: HashMap<SessionId, mpsc::Sender<OutFrame>> = HashMap::new();
@@ -563,8 +671,15 @@ fn tick_loop(
         if stopping {
             return server;
         }
-        if now.saturating_duration_since(last_summary) >= Duration::from_secs(5) {
+        if now.saturating_duration_since(last_summary) >= net.metrics_interval {
             log_summary(&server);
+            update_metrics(&metrics, |m| {
+                m.tick = server.tick_summary();
+                m.ticks = server.tick_count();
+                m.overruns = server.overruns();
+                m.sessions = server.session_count();
+                m.rejections = server.rejections();
+            });
             last_summary = now;
         }
         next = next.checked_add(period).unwrap_or(now);
@@ -634,5 +749,80 @@ pub fn log_summary(server: &Server) {
             rejections = server.rejections(),
             "tick time"
         );
+    }
+}
+
+/// Every `metrics_interval`: per-client UDP and payload bytes per second from
+/// QUIC statistics, logged and compared against [`TrafficBudget`]. Only
+/// connections seen in the previous sample count (full window).
+async fn traffic_reporter(registry: ConnRegistry, metrics: SharedMetrics, net: NetLimits) {
+    let mut interval = tokio::time::interval(net.metrics_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut prev: HashMap<ConnId, TrafficSample> = HashMap::new();
+    let mut prev_at = Instant::now();
+    loop {
+        interval.tick().await;
+        let now = Instant::now();
+        let current: HashMap<ConnId, TrafficSample> = registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(&id, (conn, counters))| {
+                let stats = conn.stats();
+                let sample = TrafficSample {
+                    down_wire: stats.udp_tx.bytes,
+                    up_wire: stats.udp_rx.bytes,
+                    down_payload: counters.down.load(Ordering::Relaxed),
+                    up_payload: counters.up.load(Ordering::Relaxed),
+                    sent_packets: stats.path.sent_packets,
+                    lost_packets: stats.path.lost_packets,
+                    rtt: stats.path.rtt,
+                };
+                (id, sample)
+            })
+            .collect();
+        let deltas: Vec<TrafficSample> = current
+            .iter()
+            .filter_map(|(id, cur)| prev.get(id).map(|old| delta(cur, old)))
+            .collect();
+        let window = now.saturating_duration_since(prev_at);
+        if let Some(report) = TrafficReport::from_samples(&deltas, window)
+            && report.clients > 0
+        {
+            log_traffic(&report);
+            update_metrics(&metrics, |m| m.traffic = Some(report));
+        }
+        prev = current;
+        prev_at = now;
+    }
+}
+
+fn delta(cur: &TrafficSample, old: &TrafficSample) -> TrafficSample {
+    TrafficSample {
+        down_wire: cur.down_wire.saturating_sub(old.down_wire),
+        up_wire: cur.up_wire.saturating_sub(old.up_wire),
+        down_payload: cur.down_payload.saturating_sub(old.down_payload),
+        up_payload: cur.up_payload.saturating_sub(old.up_payload),
+        sent_packets: cur.sent_packets.saturating_sub(old.sent_packets),
+        lost_packets: cur.lost_packets.saturating_sub(old.lost_packets),
+        rtt: cur.rtt,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // log output
+fn log_traffic(r: &TrafficReport) {
+    tracing::info!(
+        clients = r.clients,
+        down_wire_bps_mean = r.down_wire_bps.mean as u64,
+        down_wire_bps_p95 = r.down_wire_bps.p95 as u64,
+        down_wire_bps_max = r.down_wire_bps.max as u64,
+        up_wire_bps_max = r.up_wire_bps.max as u64,
+        down_payload_bps_mean = r.down_payload_bps.mean as u64,
+        rtt_ms_p95 = r.rtt_ms.p95,
+        loss_pct = r.loss_pct,
+        "traffic per client"
+    );
+    for exceeded in r.exceeded(&TrafficBudget::ARCHITECTURE) {
+        tracing::warn!(?exceeded, "traffic budget exceeded");
     }
 }

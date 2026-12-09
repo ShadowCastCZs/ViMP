@@ -329,3 +329,62 @@ fn snapshot_rate_follows_tick_rate() {
     // 30 Hz tick: allow for loopback scheduling noise.
     assert!((20..=40).contains(&count), "{count} snapshots in 1 s");
 }
+
+/// Krok 5: the running server reports tick time and per-client bytes/s
+/// (UDP and payload) and two idle-moving clients stay within budget.
+#[test]
+fn metrics_report_tick_time_and_traffic() {
+    use sixm_server::metrics::TrafficBudget;
+    use sixm_server::net::NetLimits;
+
+    let cert = dev_cert();
+    let cfg = ServerConfig {
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        auth: AuthPolicy::dev_token(TOKEN).unwrap(),
+        ..ServerConfig::default()
+    };
+    let limits = SessionLimits::default();
+    let net = NetLimits {
+        metrics_interval: Duration::from_millis(300),
+        ..NetLimits::for_server(&cfg, &limits)
+    };
+    let identity = TlsIdentity {
+        chain: vec![cert.cert.clone()],
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key.clone())),
+    };
+    let server = RunningServer::start_with(cfg, limits, net, identity).unwrap();
+    let ccfg = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    let metrics = rt.block_on(async {
+        let mut a = connect(&ccfg).await.unwrap();
+        let mut b = connect(&ccfg).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let mut rejected = 0;
+        // Keep reading so QUIC flow is realistic; wait for two full windows.
+        while start.elapsed() < Duration::from_millis(1200) {
+            a.raw.recv_snapshot(&mut rejected).await.unwrap();
+            b.raw.recv_snapshot(&mut rejected).await.unwrap();
+        }
+        let m = server.metrics();
+        a.raw.close().await;
+        b.raw.close().await;
+        m
+    });
+    drop(rt);
+    server.shutdown();
+
+    let tick = metrics.tick.expect("tick summary");
+    assert!(metrics.ticks > 0 && tick.p99 >= tick.p95 && tick.max >= tick.p99);
+    assert_eq!(metrics.sessions, 2);
+    let traffic = metrics.traffic.expect("traffic report");
+    assert_eq!(traffic.clients, 2);
+    // Wire bytes include QUIC overhead, so they exceed the payload.
+    assert!(traffic.down_payload_bps.mean > 0.0);
+    assert!(traffic.down_wire_bps.mean > traffic.down_payload_bps.mean);
+    assert!(traffic.up_wire_bps.mean > 0.0, "ACKs flow upstream");
+    assert!(
+        traffic.exceeded(&TrafficBudget::ARCHITECTURE).is_empty(),
+        "{traffic:?}"
+    );
+    println!("{traffic:?}");
+}

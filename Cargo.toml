@@ -39,3 +39,10 @@ dbg_macro = "deny"
 
 [profile.release]
 overflow-checks = true
+
+# Benchmarks with the `dev-insecure` test token: release optimisation, but
+# debug assertions stay on, so the release guard (compile_error!) still
+# forbids dev shortcuts in any build without them. Not for deployment.
+[profile.perf]
+inherits = "release"
+debug-assertions = true

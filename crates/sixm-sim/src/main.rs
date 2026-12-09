@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use sixm_client::{ClientConfig, connect};
+use sixm_client::{ClientConfig, connect_with_retry};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -90,7 +90,7 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
             let cfg = cfg.clone();
             tasks.push(tokio::spawn(async move {
                 let start = Instant::now();
-                let result = connect(&cfg).await;
+                let result = connect_with_retry(&cfg, 8, Duration::from_millis(50)).await;
                 (start.elapsed(), result)
             }));
         }

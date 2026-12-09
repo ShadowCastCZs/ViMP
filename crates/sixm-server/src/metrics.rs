@@ -1,4 +1,5 @@
-//! Metric primitives: tick-time percentiles and bytes per second.
+//! Metric primitives: tick-time percentiles, bytes per second per client
+//! and budget checks.
 //!
 //! Both keep a fixed amount of memory regardless of run time.
 
@@ -101,6 +102,150 @@ impl ByteRate {
     }
 }
 
+/// Per-client traffic budgets (ARCHITECTURE.md §1, 🧪 until benchmarked).
+/// 1 KB = 1000 B.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrafficBudget {
+    pub down_typical_bps: f64,
+    pub down_peak_bps: f64,
+    pub up_bps: f64,
+}
+
+impl TrafficBudget {
+    pub const ARCHITECTURE: Self = Self {
+        down_typical_bps: 20_000.0,
+        down_peak_bps: 50_000.0,
+        up_bps: 5_000.0,
+    };
+}
+
+/// Traffic of one connection during one reporting window (byte and packet
+/// deltas, not totals).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrafficSample {
+    /// UDP bytes sent to the client (headers of QUIC included, IP/UDP not).
+    pub down_wire: u64,
+    /// UDP bytes received from the client.
+    pub up_wire: u64,
+    /// Application frames sent (stream frames incl. length prefix, datagrams).
+    pub down_payload: u64,
+    /// Application frames received.
+    pub up_payload: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub rtt: Duration,
+}
+
+/// Distribution of a per-client value across clients.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Spread {
+    pub mean: f64,
+    pub p95: f64,
+    pub max: f64,
+}
+
+impl Spread {
+    fn of(mut values: Vec<f64>) -> Self {
+        if values.is_empty() {
+            return Self::default();
+        }
+        values.sort_unstable_by(f64::total_cmp);
+        #[allow(clippy::cast_precision_loss)] // client counts are small
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        let rank = values.len().saturating_mul(95).div_ceil(100).max(1);
+        Self {
+            mean,
+            p95: values.get(rank.saturating_sub(1)).copied().unwrap_or(0.0),
+            max: values.last().copied().unwrap_or(0.0),
+        }
+    }
+}
+
+/// Per-client bytes per second and connection quality over one window.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TrafficReport {
+    pub clients: usize,
+    pub window: Duration,
+    pub down_wire_bps: Spread,
+    pub up_wire_bps: Spread,
+    pub down_payload_bps: Spread,
+    pub up_payload_bps: Spread,
+    /// RTT spread in milliseconds.
+    pub rtt_ms: Spread,
+    /// Lost / sent packets over all clients, in percent.
+    pub loss_pct: f64,
+}
+
+/// A budget the report exceeds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BudgetExceeded {
+    /// Mean downstream above the typical budget.
+    DownTypical(f64),
+    /// Some client above the peak downstream budget.
+    DownPeak(f64),
+    /// Some client above the upstream budget.
+    Up(f64),
+}
+
+impl TrafficReport {
+    /// `None` for an empty window.
+    pub fn from_samples(samples: &[TrafficSample], window: Duration) -> Option<Self> {
+        let secs = window.as_secs_f64();
+        if secs <= 0.0 {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)] // metric values
+        let rate = |f: fn(&TrafficSample) -> u64| -> Spread {
+            Spread::of(samples.iter().map(|s| f(s) as f64 / secs).collect())
+        };
+        let sent: u64 = samples
+            .iter()
+            .map(|s| s.sent_packets)
+            .fold(0, u64::saturating_add);
+        let lost: u64 = samples
+            .iter()
+            .map(|s| s.lost_packets)
+            .fold(0, u64::saturating_add);
+        #[allow(clippy::cast_precision_loss)]
+        let loss_pct = if sent == 0 {
+            0.0
+        } else {
+            lost as f64 * 100.0 / sent as f64
+        };
+        Some(Self {
+            clients: samples.len(),
+            window,
+            down_wire_bps: rate(|s| s.down_wire),
+            up_wire_bps: rate(|s| s.up_wire),
+            down_payload_bps: rate(|s| s.down_payload),
+            up_payload_bps: rate(|s| s.up_payload),
+            rtt_ms: Spread::of(
+                samples
+                    .iter()
+                    .map(|s| s.rtt.as_secs_f64() * 1000.0)
+                    .collect(),
+            ),
+            loss_pct,
+        })
+    }
+
+    /// Budgets exceeded by wire traffic (what the client's link carries).
+    pub fn exceeded(&self, budget: &TrafficBudget) -> Vec<BudgetExceeded> {
+        let mut out = Vec::new();
+        if self.down_wire_bps.mean > budget.down_typical_bps {
+            out.push(BudgetExceeded::DownTypical(self.down_wire_bps.mean));
+        }
+        if self.down_wire_bps.max > budget.down_peak_bps {
+            out.push(BudgetExceeded::DownPeak(self.down_wire_bps.max));
+        }
+        if self.up_wire_bps.max > budget.up_bps {
+            out.push(BudgetExceeded::Up(self.up_wire_bps.max));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +303,60 @@ mod tests {
         r.record(usize::MAX);
         r.record(usize::MAX);
         assert_eq!(r.total(), u64::MAX);
+    }
+
+    fn sample(down: u64, up: u64, rtt_ms: u64) -> TrafficSample {
+        TrafficSample {
+            down_wire: down,
+            up_wire: up,
+            down_payload: down / 2,
+            up_payload: up / 2,
+            sent_packets: 100,
+            lost_packets: 1,
+            rtt: ms(rtt_ms),
+        }
+    }
+
+    #[test]
+    fn traffic_report_rates_and_spread() {
+        let samples: Vec<_> = (1..=20).map(|i| sample(i * 1000, 200, i)).collect();
+        let r = TrafficReport::from_samples(&samples, Duration::from_secs(2)).unwrap();
+        assert_eq!(r.clients, 20);
+        assert_eq!(r.down_wire_bps.mean, 5250.0);
+        assert_eq!(r.down_wire_bps.p95, 9500.0);
+        assert_eq!(r.down_wire_bps.max, 10_000.0);
+        assert_eq!(r.up_wire_bps.max, 100.0);
+        assert_eq!(r.down_payload_bps.max, 5000.0);
+        assert_eq!(r.rtt_ms.max, 20.0);
+        assert_eq!(r.loss_pct, 1.0);
+        assert!(r.exceeded(&TrafficBudget::ARCHITECTURE).is_empty());
+    }
+
+    #[test]
+    fn traffic_report_edge_cases() {
+        assert_eq!(TrafficReport::from_samples(&[], Duration::ZERO), None);
+        let empty = TrafficReport::from_samples(&[], Duration::from_secs(1)).unwrap();
+        assert_eq!((empty.clients, empty.loss_pct), (0, 0.0));
+        let huge = TrafficSample {
+            sent_packets: u64::MAX,
+            lost_packets: u64::MAX,
+            ..TrafficSample::default()
+        };
+        let r = TrafficReport::from_samples(&[huge, huge], Duration::from_secs(1)).unwrap();
+        assert_eq!(r.loss_pct, 100.0);
+    }
+
+    #[test]
+    fn budget_violations() {
+        let samples = [sample(30_000, 1000, 1), sample(60_000, 12_000, 1)];
+        let r = TrafficReport::from_samples(&samples, Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            r.exceeded(&TrafficBudget::ARCHITECTURE),
+            vec![
+                BudgetExceeded::DownTypical(45_000.0),
+                BudgetExceeded::DownPeak(60_000.0),
+                BudgetExceeded::Up(12_000.0),
+            ]
+        );
     }
 }

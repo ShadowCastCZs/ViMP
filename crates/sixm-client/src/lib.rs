@@ -281,3 +281,36 @@ pub async fn connect(cfg: &ClientConfig) -> Result<Connection, ClientError> {
     let welcome = raw.expect_welcome().await?;
     Ok(Connection { raw, welcome })
 }
+
+/// [`connect`] that retries only after `Disconnect(Overloaded)` (transient:
+/// too many handshakes in flight), with exponential backoff and jitter so
+/// many clients do not retry in lockstep. Other errors return immediately.
+pub async fn connect_with_retry(
+    cfg: &ClientConfig,
+    max_attempts: u32,
+    base_delay: Duration,
+) -> Result<Connection, ClientError> {
+    let mut attempt = 0u32;
+    loop {
+        match connect(cfg).await {
+            Err(ClientError::Rejected(DisconnectCode::Overloaded))
+                if attempt.saturating_add(1) < max_attempts =>
+            {
+                let backoff = base_delay.saturating_mul(1u32 << attempt.min(6));
+                tokio::time::sleep(backoff.saturating_add(jitter(backoff))).await;
+                attempt = attempt.saturating_add(1);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Up to `max` of extra delay, from the clock's sub-second noise (no RNG
+/// dependency; spreading retries does not need quality randomness).
+fn jitter(max: Duration) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let max_nanos = u32::try_from(max.as_nanos()).unwrap_or(u32::MAX);
+    Duration::from_nanos(u64::from(nanos.checked_rem(max_nanos.max(1)).unwrap_or(0)))
+}

@@ -2,11 +2,12 @@
 (max ~30 řádků; hotové smaž nebo sbal)
 
 ## Teď (M0 / Úloha 1)
-- [ ] Krok 5: metriky (tick time, B/s včetně režie QUIC/UDP na klienta)
+- [ ] Krok 6: AOI poloměr – při 64 klientech 28,5 kB/s down > rozpočet 20 kB/s
+- [ ] Skill `bench-report`: upravit na profil `perf` a řádek `METRICS` (změna konfigurace agenta – potvrdí uživatel)
+- [ ] Profil `perf` + `dev-insecure` není release, ale binárka s test tokenem nesmí na veřejný server (SECURITY §3)
 - [ ] Ověřit zpoždění interpolace (4 ticky) na skutečné síti při spiku; upravit ARCHITECTURE §4
 - [ ] Snapshoty: AOI (krok 6), rozpočet bajtů, priority a delty (M5); nad 768 entit se zbytek nereplikuje
 - [ ] Rate limit nových spojení podle IP a ochrana proti opakovanému handshaku (SECURITY §8, P1); lifecycle události se v ticku zpracují bez stropu
-- [ ] Klient: opakování s backoffem po `Overloaded`
 - [ ] Regresní test timeoutu zápisu (klient nečte stream) – snapshoty jdou datagramy, stream nese jen `Welcome`/`Disconnect`, zatím nejde vyvolat
 - [ ] Rozhodnout crypto backend `ring` vs. `aws-lc-rs` (ROADMAP › Rozhodnutí)
 - [ ] Omezit logování odmítnutých zpráv (SECURITY §13, P1) – zatím `debug` na každou, `warn` jen při odpojení

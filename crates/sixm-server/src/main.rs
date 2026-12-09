@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use sixm_server::auth::AuthPolicy;
 use sixm_server::config::ServerConfig;
-use sixm_server::net::{RunningServer, TlsIdentity, log_summary};
+use sixm_server::net::{MetricsSnapshot, RunningServer, TlsIdentity, log_summary};
 use sixm_server::session::SessionLimits;
 use tracing_subscriber::EnvFilter;
 
@@ -74,8 +74,43 @@ fn main() -> ExitCode {
             }
         }
     }
+    let last = running.metrics();
     if let Some(server) = running.shutdown() {
         log_summary(&server);
     }
+    // One stable key=value line on stdout for benchmark scripts.
+    println!("{}", metrics_line(&last));
     ExitCode::SUCCESS
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // report output
+fn metrics_line(m: &MetricsSnapshot) -> String {
+    let mut line = format!(
+        "METRICS ticks={} overruns={} sessions={} rejections={}",
+        m.ticks, m.overruns, m.sessions, m.rejections
+    );
+    if let Some(t) = m.tick {
+        line.push_str(&format!(
+            " tick_mean_us={} tick_p95_us={} tick_p99_us={} tick_max_us={}",
+            t.mean.as_micros(),
+            t.p95.as_micros(),
+            t.p99.as_micros(),
+            t.max.as_micros()
+        ));
+    }
+    if let Some(r) = m.traffic {
+        line.push_str(&format!(
+            " clients={} down_wire_bps_mean={} down_wire_bps_p95={} down_wire_bps_max={} up_wire_bps_mean={} up_wire_bps_max={} down_payload_bps_mean={} rtt_ms_p95={:.2} loss_pct={:.3}",
+            r.clients,
+            r.down_wire_bps.mean as u64,
+            r.down_wire_bps.p95 as u64,
+            r.down_wire_bps.max as u64,
+            r.up_wire_bps.mean as u64,
+            r.up_wire_bps.max as u64,
+            r.down_payload_bps.mean as u64,
+            r.rtt_ms.p95,
+            r.loss_pct
+        ));
+    }
+    line
 }

@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use sixm_proto::DisconnectCode;
+
 use crate::entity::EntityId;
 
 /// Session handle. Never reused within one server run.
@@ -65,11 +67,32 @@ pub enum SessionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisconnectReason {
     ProtocolVersionMismatch,
+    AuthFailed,
     TooManyViolations,
     InboxOverflow,
     WorldFull,
     HandshakeTimeout,
+    /// The network layer could not keep up with this client (full queue).
+    Overloaded,
+    ServerShutdown,
     ClientClosed,
+}
+
+impl DisconnectReason {
+    /// Code sent to the client; `None` when the client itself closed.
+    /// Internal detail (which limit was hit) is not revealed.
+    pub fn wire_code(self) -> Option<DisconnectCode> {
+        Some(match self {
+            Self::ProtocolVersionMismatch => DisconnectCode::ProtocolVersionMismatch,
+            Self::AuthFailed => DisconnectCode::AuthFailed,
+            Self::TooManyViolations | Self::InboxOverflow => DisconnectCode::ProtocolViolation,
+            Self::WorldFull => DisconnectCode::ServerFull,
+            Self::HandshakeTimeout => DisconnectCode::HandshakeTimeout,
+            Self::Overloaded => DisconnectCode::Overloaded,
+            Self::ServerShutdown => DisconnectCode::ServerShutdown,
+            Self::ClientClosed => return None,
+        })
+    }
 }
 
 /// FIFO with a fixed capacity; pushing into a full queue fails.

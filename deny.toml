@@ -15,6 +15,9 @@ allow = [
     "MIT",
     "Apache-2.0",
     "Unicode-3.0",
+    # Permissive licenses of the TLS stack (ring, rustls-webpki, untrusted, subtle).
+    "ISC",
+    "BSD-3-Clause",
 ]
 
 [licenses.private]

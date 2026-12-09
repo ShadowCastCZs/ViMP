@@ -1,0 +1,17 @@
+[package]
+name = "sixm-client"
+description = "6M client core: QUIC connection and handshake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sixm-proto.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

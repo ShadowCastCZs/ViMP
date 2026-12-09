@@ -17,11 +17,12 @@ fn hello() -> Hello {
     Hello {
         protocol_version: PROTOCOL_VERSION,
         client_build: BoundedString::try_from("sixm-test 0.1").unwrap(),
+        auth_token: BoundedString::try_from("test-token").unwrap(),
     }
 }
 
 fn encoded_hello() -> Vec<u8> {
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 160];
     let n = encode_frame(&hello(), &mut buf).unwrap();
     buf[..n].to_vec()
 }
@@ -39,6 +40,7 @@ fn max_size_hello_fits_its_limit() {
     let msg = Hello {
         protocol_version: u16::MAX,
         client_build: BoundedString::try_from("x".repeat(Hello::MAX_BUILD_LEN).as_str()).unwrap(),
+        auth_token: BoundedString::try_from("t".repeat(Hello::MAX_TOKEN_LEN).as_str()).unwrap(),
     };
     let mut buf = [0u8; 128];
     let n = encode_frame(&msg, &mut buf).unwrap();
@@ -69,7 +71,7 @@ fn rejects_empty_frame() {
 
 #[test]
 fn rejects_unknown_type() {
-    for tag in [0u8, 2, 200, 255] {
+    for tag in [0u8, 4, 200, 255] {
         assert_eq!(
             decode_frame(&[tag, 0, 0], Channel::Stream, C2S),
             Err(ProtoError::UnknownMessageType(tag))
@@ -144,15 +146,16 @@ fn rejects_invalid_fields_on_decode_and_encode() {
         let msg = Hello {
             protocol_version: PROTOCOL_VERSION,
             client_build: BoundedString::try_from(build).unwrap(),
+            auth_token: BoundedString::try_from("tok").unwrap(),
         };
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 160];
         assert_eq!(
             encode_frame(&msg, &mut buf),
             Err(ProtoError::InvalidField("client_build"))
         );
         // Hand-craft the same bytes a malicious client would send.
         let mut bytes = vec![MessageType::Hello as u8];
-        bytes.extend(postcard::to_allocvec(&(PROTOCOL_VERSION, build)).unwrap());
+        bytes.extend(postcard::to_allocvec(&(PROTOCOL_VERSION, build, "tok")).unwrap());
         let frame = decode_frame(&bytes, Channel::Stream, C2S).unwrap();
         assert_eq!(
             frame.decode::<Hello>(),
@@ -165,7 +168,7 @@ fn rejects_invalid_fields_on_decode_and_encode() {
 fn rejects_overlong_string_field() {
     let long = "x".repeat(Hello::MAX_BUILD_LEN + 1);
     let mut bytes = vec![MessageType::Hello as u8];
-    bytes.extend(postcard::to_allocvec(&(PROTOCOL_VERSION, long.as_str())).unwrap());
+    bytes.extend(postcard::to_allocvec(&(PROTOCOL_VERSION, long.as_str(), "tok")).unwrap());
     let frame = decode_frame(&bytes, Channel::Stream, C2S).unwrap();
     assert_eq!(frame.decode::<Hello>(), Err(ProtoError::Malformed));
 }
@@ -243,7 +246,7 @@ fn random_input_never_panics() {
         (state >> 33) as u8
     };
     for _ in 0..50_000 {
-        let len = usize::from(next()) % 80;
+        let len = usize::from(next()) % 140;
         let mut bytes: Vec<u8> = (0..len).map(|_| next()).collect();
         if let Some(first) = bytes.first_mut() {
             *first = if next() % 2 == 0 { 1 } else { *first };

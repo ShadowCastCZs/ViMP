@@ -4,8 +4,10 @@
 //! 1. session rate limit (before any parsing),
 //! 2. frame header: size, known type, channel, direction (`sixm-proto`),
 //! 3. message type allowed in the current session state,
-//! 4. payload decode with bounded types and field range checks,
-//! 5. consistency with server state (e.g. protocol version).
+//! 4. protocol version (read before the full decode, so an older client is
+//!    rejected gracefully),
+//! 5. payload decode with bounded types and field range checks,
+//! 6. authentication and other consistency checks with server state.
 //!
 //! Every failure is a [`Rejection`]; nothing is applied (fail closed).
 
@@ -13,11 +15,13 @@ use std::time::Instant;
 
 use sixm_proto::{
     Channel, Direction, Hello, MessageType, PROTOCOL_VERSION, ProtoError, decode_frame,
+    peek_hello_version,
 };
 
+use crate::auth::AuthPolicy;
 use crate::session::{Command, DisconnectReason, Session, SessionState};
 
-/// Why a client message was rejected. Carries no payload bytes.
+/// Why a client message was rejected. Carries no payload bytes or secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
     RateLimited,
@@ -29,6 +33,7 @@ pub enum Rejection {
     ProtocolVersionMismatch {
         client: u16,
     },
+    AuthFailed,
     InboxFull,
     SessionClosing,
 }
@@ -38,6 +43,7 @@ impl Rejection {
     pub fn fatal_reason(&self) -> Option<DisconnectReason> {
         match self {
             Self::ProtocolVersionMismatch { .. } => Some(DisconnectReason::ProtocolVersionMismatch),
+            Self::AuthFailed => Some(DisconnectReason::AuthFailed),
             Self::InboxFull => Some(DisconnectReason::InboxOverflow),
             _ => None,
         }
@@ -48,6 +54,7 @@ impl Rejection {
 /// may advance (e.g. `AwaitingHello` → `Joining`).
 pub fn validate(
     session: &mut Session,
+    auth: &AuthPolicy,
     channel: Channel,
     bytes: &[u8],
     now: Instant,
@@ -63,6 +70,8 @@ pub fn validate(
     let allowed = match (session.state, frame.msg_type) {
         (SessionState::AwaitingHello, MessageType::Hello) => true,
         (SessionState::Joining | SessionState::Active, MessageType::Hello) => false,
+        // Server→client types never pass `decode_frame` from a client.
+        (_, MessageType::Welcome | MessageType::Disconnect) => false,
     };
     if !allowed {
         return Err(Rejection::NotAllowedInState {
@@ -72,15 +81,21 @@ pub fn validate(
     }
     match frame.msg_type {
         MessageType::Hello => {
+            let version = peek_hello_version(frame.payload).map_err(Rejection::Proto)?;
+            if version != PROTOCOL_VERSION {
+                return Err(Rejection::ProtocolVersionMismatch { client: version });
+            }
             let hello = frame.decode::<Hello>().map_err(Rejection::Proto)?;
-            if hello.protocol_version != PROTOCOL_VERSION {
-                return Err(Rejection::ProtocolVersionMismatch {
-                    client: hello.protocol_version,
-                });
+            if !auth.check(hello.auth_token.as_str()) {
+                return Err(Rejection::AuthFailed);
             }
             session.state = SessionState::Joining;
             Ok(Command::Join)
         }
+        MessageType::Welcome | MessageType::Disconnect => Err(Rejection::NotAllowedInState {
+            msg: frame.msg_type,
+            state: session.state,
+        }),
     }
 }
 
@@ -91,82 +106,81 @@ mod tests {
     use sixm_proto::{BoundedString, encode_frame};
     use std::time::Duration;
 
+    const TOKEN: &str = "0123456789abcdef";
+
     fn session(now: Instant) -> Session {
         Session::new(SessionId(1), &SessionLimits::default(), now)
     }
 
-    fn hello_bytes(version: u16) -> Vec<u8> {
+    fn hello_bytes(version: u16, token: &str) -> Vec<u8> {
         let msg = Hello {
             protocol_version: version,
             client_build: BoundedString::try_from("test").unwrap(),
+            auth_token: BoundedString::try_from(token).unwrap(),
         };
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 160];
         let n = encode_frame(&msg, &mut buf).unwrap();
         buf[..n].to_vec()
     }
 
     #[test]
-    fn valid_hello_joins() {
-        let now = Instant::now();
-        let mut s = session(now);
-        let cmd = validate(&mut s, Channel::Stream, &hello_bytes(PROTOCOL_VERSION), now);
-        assert_eq!(cmd, Ok(Command::Join));
-        assert_eq!(s.state, SessionState::Joining);
-    }
-
-    #[test]
-    fn duplicate_hello_rejected() {
-        let now = Instant::now();
-        let mut s = session(now);
-        let bytes = hello_bytes(PROTOCOL_VERSION);
-        validate(&mut s, Channel::Stream, &bytes, now).unwrap();
-        assert!(matches!(
-            validate(&mut s, Channel::Stream, &bytes, now),
-            Err(Rejection::NotAllowedInState { .. })
-        ));
-        s.state = SessionState::Active;
-        assert!(matches!(
-            validate(&mut s, Channel::Stream, &bytes, now),
-            Err(Rejection::NotAllowedInState { .. })
-        ));
-    }
-
-    #[test]
-    fn version_mismatch_is_fatal() {
+    fn deny_all_rejects_valid_hello() {
         let now = Instant::now();
         let mut s = session(now);
         let r = validate(
             &mut s,
+            &AuthPolicy::DenyAll,
             Channel::Stream,
-            &hello_bytes(PROTOCOL_VERSION + 1),
+            &hello_bytes(PROTOCOL_VERSION, TOKEN),
             now,
         );
+        assert_eq!(r, Err(Rejection::AuthFailed));
+        assert_eq!(
+            r.unwrap_err().fatal_reason(),
+            Some(DisconnectReason::AuthFailed)
+        );
+        assert_eq!(s.state, SessionState::AwaitingHello);
+    }
+
+    #[test]
+    fn version_mismatch_is_fatal_and_checked_before_decode() {
+        let now = Instant::now();
+        let mut s = session(now);
+        let auth = AuthPolicy::DenyAll;
+        let newer = hello_bytes(PROTOCOL_VERSION + 1, TOKEN);
+        let r = validate(&mut s, &auth, Channel::Stream, &newer, now);
         assert_eq!(
             r,
             Err(Rejection::ProtocolVersionMismatch {
                 client: PROTOCOL_VERSION + 1
             })
         );
+        // A v1 Hello (no token field) is reported as a version mismatch too.
+        let mut v1 = vec![MessageType::Hello as u8];
+        v1.extend(postcard::to_allocvec(&(1u16, "old")).unwrap());
+        let mut s = session(now);
         assert_eq!(
-            r.unwrap_err().fatal_reason(),
-            Some(DisconnectReason::ProtocolVersionMismatch)
+            validate(&mut s, &auth, Channel::Stream, &v1, now),
+            Err(Rejection::ProtocolVersionMismatch { client: 1 })
         );
-        assert_eq!(s.state, SessionState::AwaitingHello);
     }
 
     #[test]
     fn unknown_malformed_and_wrong_channel_rejected() {
         let now = Instant::now();
         let mut s = session(now);
-        let cases: [(&[u8], Channel); 4] = [
+        let auth = AuthPolicy::DenyAll;
+        let hello = hello_bytes(PROTOCOL_VERSION, TOKEN);
+        let cases: [(&[u8], Channel); 5] = [
             (&[0x7F, 1, 2], Channel::Stream),
             (&[], Channel::Stream),
             (&[MessageType::Hello as u8, 0xFF], Channel::Stream),
-            (&hello_bytes(PROTOCOL_VERSION), Channel::Datagram),
+            (&[MessageType::Welcome as u8, 0], Channel::Stream),
+            (&hello, Channel::Datagram),
         ];
         for (bytes, ch) in cases {
             assert!(matches!(
-                validate(&mut s, ch, bytes, now),
+                validate(&mut s, &auth, ch, bytes, now),
                 Err(Rejection::Proto(_))
             ));
         }
@@ -177,24 +191,19 @@ mod tests {
     fn rate_limit_applies_before_parsing() {
         let now = Instant::now();
         let mut s = session(now);
-        let burst = SessionLimits::default().rate_burst;
-        for _ in 0..burst {
-            let _ = validate(&mut s, Channel::Stream, &[0x7F], now);
+        let auth = AuthPolicy::DenyAll;
+        for _ in 0..SessionLimits::default().rate_burst {
+            let _ = validate(&mut s, &auth, Channel::Stream, &[0x7F], now);
         }
         assert_eq!(
-            validate(&mut s, Channel::Stream, &hello_bytes(PROTOCOL_VERSION), now),
+            validate(&mut s, &auth, Channel::Stream, &[0x7F], now),
             Err(Rejection::RateLimited)
         );
         let later = now + Duration::from_secs(1);
-        assert_eq!(
-            validate(
-                &mut s,
-                Channel::Stream,
-                &hello_bytes(PROTOCOL_VERSION),
-                later
-            ),
-            Ok(Command::Join)
-        );
+        assert!(matches!(
+            validate(&mut s, &auth, Channel::Stream, &[0x7F], later),
+            Err(Rejection::Proto(_))
+        ));
     }
 
     #[test]
@@ -203,8 +212,58 @@ mod tests {
         let mut s = session(now);
         s.disconnect(DisconnectReason::ClientClosed);
         assert_eq!(
-            validate(&mut s, Channel::Stream, &hello_bytes(PROTOCOL_VERSION), now),
+            validate(
+                &mut s,
+                &AuthPolicy::DenyAll,
+                Channel::Stream,
+                &hello_bytes(PROTOCOL_VERSION, TOKEN),
+                now
+            ),
             Err(Rejection::SessionClosing)
         );
+    }
+
+    #[cfg(feature = "dev-insecure")]
+    mod dev {
+        use super::*;
+
+        fn auth() -> AuthPolicy {
+            AuthPolicy::dev_token(TOKEN).unwrap()
+        }
+
+        #[test]
+        fn valid_hello_joins() {
+            let now = Instant::now();
+            let mut s = session(now);
+            let bytes = hello_bytes(PROTOCOL_VERSION, TOKEN);
+            assert_eq!(
+                validate(&mut s, &auth(), Channel::Stream, &bytes, now),
+                Ok(Command::Join)
+            );
+            assert_eq!(s.state, SessionState::Joining);
+        }
+
+        #[test]
+        fn wrong_token_is_fatal() {
+            let now = Instant::now();
+            let mut s = session(now);
+            let bytes = hello_bytes(PROTOCOL_VERSION, "0123456789abcdeX");
+            assert_eq!(
+                validate(&mut s, &auth(), Channel::Stream, &bytes, now),
+                Err(Rejection::AuthFailed)
+            );
+        }
+
+        #[test]
+        fn duplicate_hello_rejected() {
+            let now = Instant::now();
+            let mut s = session(now);
+            let bytes = hello_bytes(PROTOCOL_VERSION, TOKEN);
+            validate(&mut s, &auth(), Channel::Stream, &bytes, now).unwrap();
+            assert!(matches!(
+                validate(&mut s, &auth(), Channel::Stream, &bytes, now),
+                Err(Rejection::NotAllowedInState { .. })
+            ));
+        }
     }
 }

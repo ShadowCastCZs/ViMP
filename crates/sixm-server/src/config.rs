@@ -5,6 +5,9 @@
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+
+use crate::auth::AuthPolicy;
 
 /// Validated server configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +18,12 @@ pub struct ServerConfig {
     pub tick_rate_hz: u16,
     /// Maximum number of concurrent client sessions.
     pub max_clients: u16,
+    /// Client authentication. `DenyAll` unless built with `dev-insecure`.
+    pub auth: AuthPolicy,
+    /// TLS certificate chain (PEM) for QUIC.
+    pub cert_path: Option<PathBuf>,
+    /// TLS private key (PEM) for QUIC. Never logged.
+    pub key_path: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -22,7 +31,8 @@ impl ServerConfig {
     pub const TICK_RATE_RANGE: (u16, u16) = (1, 128);
     pub const MAX_CLIENTS_RANGE: (u16, u16) = (1, 1024);
 
-    /// Defaults overridden by `SIXM_BIND`, `SIXM_TICK_RATE`, `SIXM_MAX_CLIENTS`.
+    /// Defaults overridden by `SIXM_BIND`, `SIXM_TICK_RATE`, `SIXM_MAX_CLIENTS`,
+    /// `SIXM_CERT`, `SIXM_KEY` and (only with `dev-insecure`) `SIXM_DEV_TOKEN`.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
@@ -47,6 +57,11 @@ impl ServerConfig {
                 .trim()
                 .parse()
                 .map_err(|_| ConfigError::Parse("SIXM_MAX_CLIENTS"))?;
+        }
+        cfg.cert_path = lookup("SIXM_CERT").map(PathBuf::from);
+        cfg.key_path = lookup("SIXM_KEY").map(PathBuf::from);
+        if let Some(token) = lookup("SIXM_DEV_TOKEN") {
+            cfg.auth = dev_token_policy(token.trim())?;
         }
         cfg.validate()?;
         Ok(cfg)
@@ -75,8 +90,23 @@ impl Default for ServerConfig {
             bind: SocketAddr::from((Ipv4Addr::LOCALHOST, Self::DEFAULT_PORT)),
             tick_rate_hz: 30,
             max_clients: 64,
+            auth: AuthPolicy::DenyAll,
+            cert_path: None,
+            key_path: None,
         }
     }
+}
+
+#[cfg(feature = "dev-insecure")]
+fn dev_token_policy(token: &str) -> Result<AuthPolicy, ConfigError> {
+    AuthPolicy::dev_token(token).ok_or(ConfigError::OutOfRange("SIXM_DEV_TOKEN"))
+}
+
+/// Without `dev-insecure` a configured test token is an error, not ignored,
+/// so nobody believes a token protects a build that rejects everyone.
+#[cfg(not(feature = "dev-insecure"))]
+fn dev_token_policy(_token: &str) -> Result<AuthPolicy, ConfigError> {
+    Err(ConfigError::DevInsecureNotBuilt)
 }
 
 /// Configuration error. Never contains secrets.
@@ -85,6 +115,7 @@ pub enum ConfigError {
     Parse(&'static str),
     OutOfRange(&'static str),
     NonLoopbackBind(SocketAddr),
+    DevInsecureNotBuilt,
 }
 
 impl fmt::Display for ConfigError {
@@ -95,6 +126,10 @@ impl fmt::Display for ConfigError {
             Self::NonLoopbackBind(addr) => write!(
                 f,
                 "refusing non-loopback bind {addr}: P0 security requirements are not complete"
+            ),
+            Self::DevInsecureNotBuilt => write!(
+                f,
+                "SIXM_DEV_TOKEN set, but the server was built without the dev-insecure feature"
             ),
         }
     }
@@ -162,6 +197,26 @@ mod tests {
         assert_eq!(
             load(&[("SIXM_BIND", "localhost")]),
             Err(ConfigError::Parse("SIXM_BIND"))
+        );
+    }
+
+    #[cfg(not(feature = "dev-insecure"))]
+    #[test]
+    fn dev_token_without_feature_is_an_error() {
+        assert_eq!(
+            load(&[("SIXM_DEV_TOKEN", "0123456789abcdef")]),
+            Err(ConfigError::DevInsecureNotBuilt)
+        );
+        assert_eq!(load(&[]).unwrap().auth, AuthPolicy::DenyAll);
+    }
+
+    #[cfg(feature = "dev-insecure")]
+    #[test]
+    fn dev_token_is_validated() {
+        assert!(load(&[("SIXM_DEV_TOKEN", "0123456789abcdef")]).is_ok());
+        assert_eq!(
+            load(&[("SIXM_DEV_TOKEN", "short")]),
+            Err(ConfigError::OutOfRange("SIXM_DEV_TOKEN"))
         );
     }
 }

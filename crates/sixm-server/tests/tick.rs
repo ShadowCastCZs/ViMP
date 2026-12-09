@@ -1,31 +1,42 @@
 //! Server-level tests: handshake through the validation layer, bounded
 //! queues, hostile input, capacity limits and tick-time measurement.
+//! Joining needs the dev test token, so these run with `--features dev-insecure`
+//! (CI: `--all-features`).
+#![cfg(feature = "dev-insecure")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::time::{Duration, Instant};
 
 use sixm_proto::{BoundedString, Channel, Hello, PROTOCOL_VERSION, encode_frame};
+use sixm_server::auth::AuthPolicy;
 use sixm_server::config::ServerConfig;
 use sixm_server::server::{ConnectError, ReceiveOutcome, Server};
 use sixm_server::session::{DisconnectReason, SessionId, SessionLimits, SessionState};
 use sixm_server::validation::Rejection;
 
+const TOKEN: &str = "0123456789abcdef";
+
+fn config(max_clients: u16) -> ServerConfig {
+    ServerConfig {
+        max_clients,
+        auth: AuthPolicy::dev_token(TOKEN).unwrap(),
+        ..ServerConfig::default()
+    }
+}
+
 fn hello(version: u16) -> Vec<u8> {
     let msg = Hello {
         protocol_version: version,
         client_build: BoundedString::try_from("sixm-test").unwrap(),
+        auth_token: BoundedString::try_from(TOKEN).unwrap(),
     };
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 160];
     let n = encode_frame(&msg, &mut buf).unwrap();
     buf[..n].to_vec()
 }
 
 fn server(max_clients: u16, max_entities: u32) -> Server {
-    let cfg = ServerConfig {
-        max_clients,
-        ..ServerConfig::default()
-    };
-    Server::new(cfg, SessionLimits::default(), max_entities)
+    Server::new(config(max_clients), SessionLimits::default(), max_entities)
 }
 
 fn join(server: &mut Server, now: Instant) -> SessionId {
@@ -120,7 +131,7 @@ fn rate_limit_rejects_burst() {
         max_violations: u32::MAX,
         ..SessionLimits::default()
     };
-    let mut s = Server::new(ServerConfig::default(), limits, 16);
+    let mut s = Server::new(config(64), limits, 16);
     let now = Instant::now();
     let id = s.connect(now).unwrap();
     let burst = limits.rate_burst;
@@ -173,7 +184,7 @@ fn inbox_overflow_is_bounded_and_fatal() {
         inbox_capacity: 0,
         ..SessionLimits::default()
     };
-    let mut s = Server::new(ServerConfig::default(), limits, 16);
+    let mut s = Server::new(config(64), limits, 16);
     let now = Instant::now();
     let id = s.connect(now).unwrap();
     assert_eq!(

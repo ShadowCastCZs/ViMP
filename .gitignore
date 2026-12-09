@@ -27,3 +27,6 @@
 *.swp
 .DS_Store
 Thumbs.db
+
+# Dev TLS certificate and key (sixm-sim devcert)
+/dev-certs/

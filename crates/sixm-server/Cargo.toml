@@ -6,10 +6,23 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Test-token authentication (SECURITY.md §3). Compile error in release builds.
+dev-insecure = []
+
 [dependencies]
 sixm-proto.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+sixm-client.workspace = true
+rcgen.workspace = true
+postcard.workspace = true
 
 [lints]
 workspace = true

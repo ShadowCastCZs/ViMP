@@ -1,17 +1,18 @@
-//! `sixm-server` binary: validates configuration and runs the tick loop.
-//! Transport (ADR-0001) arrives in krok 3; until then no client can connect.
+//! `sixm-server` binary: QUIC endpoint (ADR-0001) plus tick thread.
 //!
-//! `SIXM_RUN_SECONDS` stops the loop after the given time (for measurement).
+//! Required: `SIXM_CERT`, `SIXM_KEY` (PEM; `sixm-sim devcert` creates dev
+//! ones). Optional: `SIXM_BIND`, `SIXM_TICK_RATE`, `SIXM_MAX_CLIENTS`,
+//! `SIXM_RUN_SECONDS` (stop after N seconds) and, only in a `dev-insecure`
+//! build, `SIXM_DEV_TOKEN`.
 
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use sixm_server::auth::AuthPolicy;
 use sixm_server::config::ServerConfig;
-use sixm_server::server::{DEFAULT_MAX_ENTITIES, Server};
+use sixm_server::net::{RunningServer, TlsIdentity, log_summary};
 use sixm_server::session::SessionLimits;
 use tracing_subscriber::EnvFilter;
-
-const SUMMARY_EVERY: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -35,55 +36,46 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let (Some(cert), Some(key)) = (cfg.cert_path.clone(), cfg.key_path.clone()) else {
+        tracing::error!("SIXM_CERT and SIXM_KEY are required (dev: `sixm-sim devcert`)");
+        return ExitCode::FAILURE;
+    };
+    let identity = match TlsIdentity::from_pem_files(&cert, &key) {
+        Ok(identity) => identity,
+        Err(err) => {
+            tracing::error!(%err, "cannot load TLS identity");
+            return ExitCode::FAILURE;
+        }
+    };
+    if cfg.auth == AuthPolicy::DenyAll {
+        tracing::warn!("no authentication available in this build: every client will be rejected");
+    }
     tracing::info!(
         bind = %cfg.bind,
         tick_rate_hz = cfg.tick_rate_hz,
         max_clients = cfg.max_clients,
+        auth = ?cfg.auth,
         protocol_version = sixm_proto::PROTOCOL_VERSION,
-        "starting tick loop; transport not implemented yet"
+        "starting server"
     );
 
-    let mut server = Server::new(cfg, SessionLimits::default(), DEFAULT_MAX_ENTITIES);
-    run(&mut server, run_for);
-    log_summary(&server);
+    let running = match RunningServer::start(cfg, SessionLimits::default(), identity) {
+        Ok(running) => running,
+        Err(err) => {
+            tracing::error!(%err, "cannot start server");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run_for {
+        Some(limit) => std::thread::sleep(limit),
+        None => {
+            while running.is_running() {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+    if let Some(server) = running.shutdown() {
+        log_summary(&server);
+    }
     ExitCode::SUCCESS
-}
-
-/// Fixed-rate loop. A late tick does not try to catch up (no spiral).
-fn run(server: &mut Server, run_for: Option<Duration>) {
-    let period = server.tick_period();
-    let started = Instant::now();
-    let mut next = started;
-    let mut last_summary = started;
-    loop {
-        server.tick();
-        let now = Instant::now();
-        if run_for.is_some_and(|limit| now.saturating_duration_since(started) >= limit) {
-            break;
-        }
-        if now.saturating_duration_since(last_summary) >= SUMMARY_EVERY {
-            log_summary(server);
-            last_summary = now;
-        }
-        next = next.checked_add(period).unwrap_or(now);
-        match next.checked_duration_since(now) {
-            Some(wait) => std::thread::sleep(wait),
-            None => next = now,
-        }
-    }
-}
-
-fn log_summary(server: &Server) {
-    if let Some(s) = server.tick_summary() {
-        tracing::info!(
-            ticks = server.tick_count(),
-            mean_us = s.mean.as_micros(),
-            p95_us = s.p95.as_micros(),
-            p99_us = s.p99.as_micros(),
-            max_us = s.max.as_micros(),
-            overruns = server.overruns(),
-            sessions = server.session_count(),
-            "tick time"
-        );
-    }
 }

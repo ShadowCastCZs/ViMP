@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use sixm_proto::Channel;
+use sixm_proto::frame::MAX_STREAM_FRAME;
+use sixm_proto::{Channel, Disconnect, Message, PROTOCOL_VERSION, Welcome, encode_frame};
 
 use crate::config::ServerConfig;
 use crate::entity::{EntityId, EntityRegistry};
@@ -41,6 +42,14 @@ pub enum ReceiveOutcome {
     UnknownSession,
 }
 
+/// A frame the network layer must send on the session's reliable stream
+/// (without the stream length prefix).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outbound {
+    pub session: SessionId,
+    pub frame: Vec<u8>,
+}
+
 /// Result of one tick, for the network layer and metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickReport {
@@ -61,6 +70,7 @@ pub struct Server {
     tick_times: LatencyWindow,
     overruns: u64,
     rejections: u64,
+    outgoing: Vec<Outbound>,
 }
 
 impl Server {
@@ -75,6 +85,7 @@ impl Server {
             tick_times: LatencyWindow::new(TICK_WINDOW),
             overruns: 0,
             rejections: 0,
+            outgoing: Vec::new(),
         }
     }
 
@@ -121,7 +132,7 @@ impl Server {
         let Some(session) = self.sessions.get_mut(&id) else {
             return ReceiveOutcome::UnknownSession;
         };
-        let result = validate(session, channel, bytes, now)
+        let result = validate(session, &self.cfg.auth, channel, bytes, now)
             .and_then(|cmd| session.inbox.push(cmd).map_err(|_| Rejection::InboxFull));
         match result {
             Ok(()) => ReceiveOutcome::Accepted,
@@ -143,9 +154,27 @@ impl Server {
 
     /// The client closed the connection.
     pub fn close(&mut self, id: SessionId) {
+        self.disconnect(id, DisconnectReason::ClientClosed);
+    }
+
+    /// Ends a session at the next tick (e.g. network overload, shutdown).
+    pub fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
         if let Some(session) = self.sessions.get_mut(&id) {
-            session.disconnect(DisconnectReason::ClientClosed);
+            session.disconnect(reason);
         }
+    }
+
+    /// Ends every session at the next tick.
+    pub fn disconnect_all(&mut self, reason: DisconnectReason) {
+        for session in self.sessions.values_mut() {
+            session.disconnect(reason);
+        }
+    }
+
+    /// Frames produced since the last call, in order. The network layer sends
+    /// them before acting on [`TickReport::disconnected`].
+    pub fn take_outgoing(&mut self) -> Vec<Outbound> {
+        std::mem::take(&mut self.outgoing)
     }
 
     /// Runs one simulation step at the current time.
@@ -160,12 +189,18 @@ impl Server {
         self.tick = self.tick.saturating_add(1);
 
         let per_tick = self.limits.commands_per_tick;
+        let ctx = ApplyCtx {
+            tick: self.tick,
+            tick_rate_hz: self.cfg.tick_rate_hz,
+        };
         for session in self.sessions.values_mut() {
             for _ in 0..per_tick {
                 let Some(cmd) = session.inbox.pop() else {
                     break;
                 };
-                apply(&mut self.world, session, cmd);
+                if let Some(welcome) = apply(&mut self.world, session, cmd, ctx) {
+                    push_frame(&mut self.outgoing, session.id, &welcome);
+                }
             }
         }
 
@@ -200,10 +235,20 @@ impl Server {
             .collect();
         for &(id, reason) in &closing {
             if let Some(session) = self.sessions.remove(&id) {
+                if let Some(code) = reason.wire_code() {
+                    let msg = Disconnect {
+                        code,
+                        server_protocol_version: PROTOCOL_VERSION,
+                    };
+                    push_frame(&mut self.outgoing, id, &msg);
+                }
                 if let Some(entity) = session.entity {
                     self.world.remove(entity);
                 }
-                if reason == DisconnectReason::ClientClosed {
+                if matches!(
+                    reason,
+                    DisconnectReason::ClientClosed | DisconnectReason::ServerShutdown
+                ) {
                     tracing::debug!(session = %id, "session closed");
                 } else {
                     tracing::warn!(session = %id, ?reason, violations = session.violations, "session disconnected");
@@ -246,12 +291,40 @@ impl Server {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ApplyCtx {
+    tick: u64,
+    tick_rate_hz: u16,
+}
+
+/// Encodes a server message into the outgoing queue. Encoding our own
+/// message can only fail on a bug; it is logged and the frame dropped.
+fn push_frame<M: Message>(out: &mut Vec<Outbound>, session: SessionId, msg: &M) {
+    let mut buf = vec![0u8; MAX_STREAM_FRAME];
+    match encode_frame(msg, &mut buf) {
+        Ok(len) => {
+            buf.truncate(len);
+            out.push(Outbound {
+                session,
+                frame: buf,
+            });
+        }
+        Err(err) => tracing::error!(%session, %err, "failed to encode server message"),
+    }
+}
+
 /// Applies one validated command. The only place commands change the world.
-fn apply(world: &mut EntityRegistry<Entity>, session: &mut Session, cmd: Command) {
+/// Returns the `Welcome` to send when a client joined.
+fn apply(
+    world: &mut EntityRegistry<Entity>,
+    session: &mut Session,
+    cmd: Command,
+    ctx: ApplyCtx,
+) -> Option<Welcome> {
     match cmd {
         Command::Join => {
             if session.state != SessionState::Joining {
-                return;
+                return None;
             }
             let entity = Entity {
                 owner: Some(session.id),
@@ -261,8 +334,19 @@ fn apply(world: &mut EntityRegistry<Entity>, session: &mut Session, cmd: Command
                 Ok(id) => {
                     session.entity = Some(id);
                     session.state = SessionState::Active;
+                    Some(Welcome {
+                        protocol_version: PROTOCOL_VERSION,
+                        session_id: session.id.0,
+                        entity_index: id.index,
+                        entity_generation: id.generation,
+                        tick_rate_hz: ctx.tick_rate_hz,
+                        server_tick: ctx.tick,
+                    })
                 }
-                Err(_) => session.disconnect(DisconnectReason::WorldFull),
+                Err(_) => {
+                    session.disconnect(DisconnectReason::WorldFull);
+                    None
+                }
             }
         }
     }

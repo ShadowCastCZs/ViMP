@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sixm-proto", "crates/sixm-server"]
+members = ["crates/sixm-proto", "crates/sixm-server", "crates/sixm-client", "crates/sixm-sim"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,10 +10,19 @@ publish = false
 
 [workspace.dependencies]
 sixm-proto = { path = "crates/sixm-proto" }
+sixm-server = { path = "crates/sixm-server" }
+sixm-client = { path = "crates/sixm-client" }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "alloc"] }
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
+# Transport (ADR-0001): QUIC over rustls with the ring backend, TLS 1.3 only.
+quinn = { version = "0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23.31", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1.12", features = ["std"] }
+tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
+# Dev certificate generation, sixm-sim only (ROADMAP › Rozhodnutí).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

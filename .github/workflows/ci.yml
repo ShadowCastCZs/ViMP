@@ -34,7 +34,12 @@ jobs:
       - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # dev-insecure enables the test-token path used by handshake/net tests.
+      - run: cargo test --workspace --all-features --locked
+      # Guard: dev-insecure must not compile in release (SECURITY.md §3).
+      - run: "! cargo check --release -p sixm-server --features dev-insecure --locked"
 
   supply-chain:
     runs-on: ubuntu-latest

@@ -101,9 +101,9 @@ Zatím **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní 
 ## Rozhodnutí
 | Téma | Stav |
 |---|---|
-| ADR-001 Transport | doporučení: QUIC (datagramy + streamy), uzavřít spikem v M0 |
+| ADR-001 Transport | **přijato 2026-12-09** ([0001](docs/adr/0001-transport.md)): QUIC přes `quinn`, datagramy + stream, bez 0-RTT; schváleny závislosti `quinn`, `rustls`, crypto backend, `tokio`; potvrdit spikem |
 | Poskytovatel identity (vlastní účty / Steam / Discord / jiný) | **otevřené**, uzavřít před M8 |
-| ADR-002 Formát serializace zpráv (vlastní bit-packing / existující knihovna s limity) | **otevřené**, uzavřít v M0 (Úloha 1, krok 0) |
+| ADR-002 Formát serializace zpráv | **přijato 2026-12-09** ([0002](docs/adr/0002-serializace.md)): `postcard` + bounded typy, od M5 bit-packing pro snapshoty (vlastní ADR) |
 | Schopnosti LarpCity/Darner | **neznámé**, zjistí S1 |
 | Cílové tick rate, počet hráčů, limity | hypotézy v `ARCHITECTURE.md` §1, ověří M7 |
 | Názvy modelů a podpora `model:` ve skillech | ověřit v aktuálním Claude Code v M0 |

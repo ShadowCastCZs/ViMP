@@ -2,8 +2,7 @@
 (max ~30 řádků; hotové smaž nebo sbal)
 
 ## Teď (M0)
-- [ ] ADR-001 Transport (spike, nejsilnější model)
-- [ ] ADR-002 Formát serializace
+- [ ] Spike transportu podle ADR-0001 › Ověření (RTT, režie, ztráty), výsledek zapsat do ADR
 - [ ] Rust workspace, CI (fmt, clippy, test, `cargo deny`, `cargo audit`)
 - [ ] `sixm-proto`: rámování zpráv, max. velikosti, bounded dekódování, verze protokolu
 - [ ] Model hrozeb v1 (`SECURITY.md` §1 upřesnit)

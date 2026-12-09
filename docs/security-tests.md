@@ -15,6 +15,7 @@
 | §5 Frekvence | `tick.rs`: `rate_limit_rejects_burst`, `violations_disconnect_before_rate_limit` |
 | §8 Omezené fronty, jeden klient nezastaví tick | `tick.rs`: `inbox_overflow_is_bounded_and_fatal`, `tick_time_with_64_sessions`; `net.rs`: `hostile_client_does_not_disturb_others` (soused dostává snapshoty bez výpadku > 250 ms, 0 přetečení ticku) |
 | §8 Limit neověřených spojení, timeouty | `tick.rs`: `pending_handshakes_are_capped`, `handshake_timeout_disconnects_silent_sessions`, `server_full_and_world_full`; retry token v `net.rs` (každé spojení) |
+| Brána M2: reconnect a timeout | `memory.rs`: `reconnect_gets_new_session_and_old_entity_despawns`, `client_close_ends_session`; `net.rs`: `vanished_client_is_dropped_and_can_reconnect` (síť zmizí bez QUIC close → idle timeout), `handshake_is_retried_after_timeout`; klient `only_transient_errors_are_retried`, `backoff_doubles_and_is_capped` |
 | §8 [P1] Rate limit podle IP, opakovaný handshake | **chybí** – `TODO.md` |
 | §3 Dev zkratky nejdou do release | CI: `! cargo check --release … --features dev-insecure`; `config.rs`: `bench_world_needs_dev_insecure`, test tokenu bez featury |
 | §9 Autentizace (dev token) | `auth.rs` unit testy; `net.rs`: `wrong_token_is_rejected` |

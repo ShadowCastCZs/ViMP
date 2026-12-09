@@ -80,6 +80,20 @@ impl fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
+impl ClientError {
+    /// Worth retrying: the server was busy, the handshake was lost on the
+    /// network or the connection broke before `Welcome`. Rejections for
+    /// auth, version or a full server are final.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout
+                | Self::Closed
+                | Self::Rejected(DisconnectCode::Overloaded | DisconnectCode::HandshakeTimeout)
+        )
+    }
+}
+
 /// rustls 0.23.48 deprecates the ring provider (no post-quantum key
 /// exchange); see the server's `net::crypto_provider` and TODO.md.
 #[allow(deprecated)]
@@ -151,7 +165,10 @@ impl QuicClientTransport {
         let connection = tokio::time::timeout(cfg.timeout, connecting)
             .await
             .map_err(|_| ClientError::Timeout)?
-            .map_err(|e| ClientError::Connect(e.to_string()))?;
+            .map_err(|e| match e {
+                quinn::ConnectionError::TimedOut => ClientError::Timeout,
+                e => ClientError::Connect(e.to_string()),
+            })?;
         let (send, recv) = connection
             .open_bi()
             .await
@@ -365,6 +382,8 @@ impl<T: ClientTransport> ClientSession<T> {
 pub struct Connection {
     pub raw: RawConnection,
     pub welcome: Welcome,
+    /// Handshake attempts it took (1 = first try).
+    pub attempts: u32,
 }
 
 /// Connects and performs the versioned handshake.
@@ -373,28 +392,75 @@ pub async fn connect(cfg: &ClientConfig) -> Result<Connection, ClientError> {
     raw.send_hello(PROTOCOL_VERSION, &cfg.client_build, &cfg.auth_token)
         .await?;
     let welcome = raw.expect_welcome().await?;
-    Ok(Connection { raw, welcome })
+    Ok(Connection {
+        raw,
+        welcome,
+        attempts: 1,
+    })
 }
 
-/// [`connect`] that retries only after `Disconnect(Overloaded)` (transient:
-/// too many handshakes in flight), with exponential backoff and jitter so
-/// many clients do not retry in lockstep. Other errors return immediately.
+/// How [`connect_with_retry`] repeats a failed handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Total handshake attempts, including the first (at least 1).
+    pub max_attempts: u32,
+    /// Delay before the first retry; doubles with every further retry.
+    pub base_delay: Duration,
+    /// Upper bound of one delay (before jitter).
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 8,
+            base_delay: Duration::from_millis(50),
+            max_delay: Duration::from_secs(2),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Delay before retry number `retry` (0-based), without jitter.
+    pub fn backoff(&self, retry: u32) -> Duration {
+        self.base_delay
+            .saturating_mul(1u32 << retry.min(16))
+            .min(self.max_delay)
+    }
+}
+
+/// [`connect`] that retries transient failures ([`ClientError::is_transient`]:
+/// `Overloaded`, a lost handshake, a timeout) with exponential backoff and
+/// jitter, so many clients do not retry in lockstep. Final errors return
+/// immediately; after the last attempt its error is returned.
 pub async fn connect_with_retry(
     cfg: &ClientConfig,
-    max_attempts: u32,
-    base_delay: Duration,
+    policy: &RetryPolicy,
 ) -> Result<Connection, ClientError> {
-    let mut attempt = 0u32;
+    connect_with_retry_observed(cfg, policy, |_| {}).await
+}
+
+/// [`connect_with_retry`] that reports each error it retries (measurement).
+pub async fn connect_with_retry_observed(
+    cfg: &ClientConfig,
+    policy: &RetryPolicy,
+    mut on_retry: impl FnMut(&ClientError),
+) -> Result<Connection, ClientError> {
+    let max_attempts = policy.max_attempts.max(1);
+    let mut retry = 0u32;
     loop {
         match connect(cfg).await {
-            Err(ClientError::Rejected(DisconnectCode::Overloaded))
-                if attempt.saturating_add(1) < max_attempts =>
-            {
-                let backoff = base_delay.saturating_mul(1u32 << attempt.min(6));
-                tokio::time::sleep(backoff.saturating_add(jitter(backoff))).await;
-                attempt = attempt.saturating_add(1);
+            Ok(mut conn) => {
+                conn.attempts = retry.saturating_add(1);
+                return Ok(conn);
             }
-            other => return other,
+            Err(e) if e.is_transient() && retry.saturating_add(1) < max_attempts => {
+                on_retry(&e);
+                let backoff = policy.backoff(retry);
+                tokio::time::sleep(backoff.saturating_add(jitter(backoff))).await;
+                retry = retry.saturating_add(1);
+            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -539,5 +605,42 @@ mod tests {
         let sent = s.transport.sent_datagrams.borrow();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0][0], MessageType::SnapshotAck as u8);
+    }
+
+    #[test]
+    fn only_transient_errors_are_retried() {
+        for e in [
+            ClientError::Timeout,
+            ClientError::Closed,
+            ClientError::Rejected(DisconnectCode::Overloaded),
+            ClientError::Rejected(DisconnectCode::HandshakeTimeout),
+        ] {
+            assert!(e.is_transient(), "{e}");
+        }
+        for e in [
+            ClientError::Config("x"),
+            ClientError::Connect("tls".into()),
+            ClientError::Rejected(DisconnectCode::AuthFailed),
+            ClientError::Rejected(DisconnectCode::ProtocolVersionMismatch),
+            ClientError::Rejected(DisconnectCode::ServerFull),
+            ClientError::Unexpected(MessageType::Snapshot),
+        ] {
+            assert!(!e.is_transient(), "{e}");
+        }
+    }
+
+    #[test]
+    fn backoff_doubles_and_is_capped() {
+        let p = RetryPolicy {
+            max_attempts: 100,
+            base_delay: Duration::from_millis(50),
+            max_delay: Duration::from_secs(2),
+        };
+        assert_eq!(p.backoff(0), Duration::from_millis(50));
+        assert_eq!(p.backoff(1), Duration::from_millis(100));
+        assert_eq!(p.backoff(5), Duration::from_millis(1600));
+        assert_eq!(p.backoff(6), Duration::from_secs(2));
+        assert_eq!(p.backoff(u32::MAX), Duration::from_secs(2));
+        assert!(jitter(p.backoff(3)) < p.backoff(3));
     }
 }

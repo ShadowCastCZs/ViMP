@@ -166,3 +166,56 @@ fn client_close_ends_session() {
     assert_eq!(tick.metrics().sessions, 0);
     tick.shutdown();
 }
+
+/// Entity keys of the next snapshot part.
+fn snapshot_keys(c: &MemoryClient) -> Vec<(u32, u32)> {
+    let snap: Snapshot = decode(Channel::Datagram, &next_frame(c, Channel::Datagram));
+    snap.entities
+        .as_slice()
+        .iter()
+        .map(|e| (e.entity_index, e.entity_generation))
+        .collect()
+}
+
+/// Gate M2: a client that leaves and connects again gets a new session and
+/// entity; the old entity is no longer replicated to anyone.
+#[test]
+fn reconnect_gets_new_session_and_old_entity_despawns() {
+    let (tick, net) = start(4, MemoryLimits::default());
+    let observer = net.connect().unwrap();
+    observer.send(Channel::Stream, &hello());
+    let _: Welcome = decode(Channel::Stream, &next_frame(&observer, Channel::Stream));
+
+    let first = net.connect().unwrap();
+    first.send(Channel::Stream, &hello());
+    let w1: Welcome = decode(Channel::Stream, &next_frame(&first, Channel::Stream));
+    let old = (w1.entity_index, w1.entity_generation);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !snapshot_keys(&observer).contains(&old) {
+        assert!(Instant::now() < deadline, "first entity never replicated");
+    }
+    first.close();
+
+    let second = net.connect().unwrap();
+    second.send(Channel::Stream, &hello());
+    let w2: Welcome = decode(Channel::Stream, &next_frame(&second, Channel::Stream));
+    let new = (w2.entity_index, w2.entity_generation);
+    assert_ne!(w2.session_id, w1.session_id, "fresh session");
+    assert_ne!(new, old, "fresh entity (generation bumps on reuse)");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let keys = snapshot_keys(&observer);
+        if keys.contains(&new) && !keys.contains(&old) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "old entity still replicated");
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tick.metrics().sessions != 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(tick.metrics().sessions, 2);
+    let state = tick.shutdown().unwrap();
+    assert_eq!(state.rejections(), 0);
+}

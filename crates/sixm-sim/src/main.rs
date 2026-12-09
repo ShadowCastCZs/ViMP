@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use sixm_client::{ClientConfig, connect_with_retry};
+use sixm_client::{ClientConfig, ClientError, RetryPolicy, connect_with_retry_observed};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -115,20 +115,33 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
             let cfg = cfg.clone();
             tasks.push(tokio::spawn(async move {
                 let start = Instant::now();
-                let result = connect_with_retry(&cfg, 8, Duration::from_millis(50)).await;
-                (start.elapsed(), result)
+                let mut causes = RetryCauses::default();
+                let result = connect_with_retry_observed(&cfg, &RetryPolicy::default(), |e| {
+                    causes.record(e);
+                })
+                .await;
+                (start.elapsed(), result, causes)
             }));
         }
         let mut times = Vec::with_capacity(count);
         let mut failures = 0usize;
+        let mut retried = 0usize;
+        let mut causes = RetryCauses::default();
+        let mut max_attempts = 0u32;
         let mut connections = Vec::with_capacity(count);
         for task in tasks {
             match task.await {
-                Ok((elapsed, Ok(conn))) => {
+                Ok((elapsed, Ok(conn), c)) => {
+                    causes.add(&c);
                     times.push(elapsed);
+                    if conn.attempts > 1 {
+                        retried = retried.saturating_add(1);
+                    }
+                    max_attempts = max_attempts.max(conn.attempts);
                     connections.push(conn);
                 }
-                Ok((_, Err(err))) => {
+                Ok((_, Err(err), c)) => {
+                    causes.add(&c);
                     failures = failures.saturating_add(1);
                     eprintln!("client failed: {err}");
                 }
@@ -144,7 +157,7 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
                 .unwrap_or_default()
         };
         println!(
-            "clients: {} ok, {failures} failed; handshake p50 {:?}, p99 {:?}, max {:?}",
+            "clients: {} ok, {failures} failed, {retried} retried (max {max_attempts} attempts, retries: {causes}); handshake p50 {:?}, p99 {:?}, max {:?}",
             times.len(),
             pct(50),
             pct(99),
@@ -343,5 +356,40 @@ fn hold_fraction(traces: &[ClientTrace], delay_ticks: f64) -> f64 {
         0.0
     } else {
         holds as f64 / frames as f64
+    }
+}
+
+/// Why handshakes were retried (`clients` report).
+#[derive(Debug, Default, Clone, Copy)]
+struct RetryCauses {
+    overloaded: u32,
+    timeout: u32,
+    other: u32,
+}
+
+impl RetryCauses {
+    fn record(&mut self, e: &ClientError) {
+        let slot = match e {
+            ClientError::Rejected(sixm_proto::DisconnectCode::Overloaded) => &mut self.overloaded,
+            ClientError::Timeout => &mut self.timeout,
+            _ => &mut self.other,
+        };
+        *slot = slot.saturating_add(1);
+    }
+
+    fn add(&mut self, o: &Self) {
+        self.overloaded = self.overloaded.saturating_add(o.overloaded);
+        self.timeout = self.timeout.saturating_add(o.timeout);
+        self.other = self.other.saturating_add(o.other);
+    }
+}
+
+impl std::fmt::Display for RetryCauses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} overloaded, {} timeout, {} other",
+            self.overloaded, self.timeout, self.other
+        )
     }
 }

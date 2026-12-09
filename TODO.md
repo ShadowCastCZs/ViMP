@@ -1,9 +1,8 @@
 # TODO.md – 6M
 (max ~30 řádků; hotové smaž nebo sbal)
 
-## Teď (M0 / Úloha 1)
-- [ ] Další úloha: vybrat z ROADMAP (P1 bezpečnost, M1–M3)
-- [ ] Klient: opakovat handshake i po timeoutu (při 20 % ztrátě 1–3 z 64 nedokončí do 5 s); zvážit delší handshake timeout
+## Teď (Úloha 2: kroky 4–5 v ROADMAP)
+- [ ] Opuštěný pokus o handshake (klient to vzdal, jeho close se ztratil) drží slot do idle timeoutu (10 s) → u plného serveru `ServerFull`. Řešení: převzetí session podle identity hráče (až bude identita) nebo kratší timeout pro neaktivní spojení
 - [ ] M7: zátěžový test přes skutečnou síť (úzké hrdlo, burst ztráty, Linux server) – co spike neověřil
 - [ ] M5: grid místo O(n²) průchodu AOI; delty + kvantizace (64 klientů v jednom bodě = 28,5 kB/s > 20 kB/s)
 - [ ] Profil `perf` + `dev-insecure` není release, ale binárka s test tokenem nesmí na veřejný server (SECURITY §3)

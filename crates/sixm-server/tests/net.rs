@@ -4,14 +4,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sixm_client::{ClientConfig, ClientError, RawConnection, connect};
+use sixm_client::{
+    ClientConfig, ClientError, RawConnection, RetryPolicy, connect, connect_with_retry,
+};
 use sixm_proto::{DisconnectCode, MessageType, PROTOCOL_VERSION};
 use sixm_server::auth::AuthPolicy;
 use sixm_server::config::ServerConfig;
-use sixm_server::net::{RunningServer, TlsIdentity};
+use sixm_server::net::{NetLimits, RunningServer, TlsIdentity};
 use sixm_server::session::SessionLimits;
 
 const TOKEN: &str = "0123456789abcdef";
@@ -496,4 +500,177 @@ fn client_acks_snapshots_over_quic() {
     // Loopback: the ack for tick N arrives within a few ticks.
     assert!(max <= 5 && mean <= 3.0, "ack lag mean {mean}, max {max}");
     assert_eq!(state.rejections(), 0, "valid acks are never rejected");
+}
+
+/// Loopback UDP relay for one client at a time whose link can be cut: models
+/// a client whose network vanishes without a QUIC close, or a handshake lost
+/// on the way. Lives as long as the runtime it was started on.
+struct Relay {
+    addr: SocketAddr,
+    cut: Arc<AtomicBool>,
+}
+
+async fn relay(upstream: SocketAddr) -> Relay {
+    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    back.connect(upstream).await.unwrap();
+    let addr = front.local_addr().unwrap();
+    let cut = Arc::new(AtomicBool::new(false));
+    let peer: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+    tokio::spawn({
+        let (front, back, cut, peer) = (front.clone(), back.clone(), cut.clone(), peer.clone());
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = front.recv_from(&mut buf).await {
+                *peer.lock().unwrap() = Some(from);
+                if !cut.load(Ordering::Relaxed) {
+                    let _ = back.send(&buf[..n]).await;
+                }
+            }
+        }
+    });
+    tokio::spawn({
+        let cut = cut.clone();
+        async move {
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = back.recv(&mut buf).await {
+                let to = *peer.lock().unwrap();
+                if let Some(to) = to
+                    && !cut.load(Ordering::Relaxed)
+                {
+                    let _ = front.send_to(&buf[..n], to).await;
+                }
+            }
+        }
+    });
+    Relay { addr, cut }
+}
+
+fn start_idle(cert: &DevCert, idle_timeout: Duration) -> RunningServer {
+    let cfg = ServerConfig {
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        auth: AuthPolicy::dev_token(TOKEN).unwrap(),
+        ..ServerConfig::default()
+    };
+    let limits = SessionLimits::default();
+    let net = NetLimits {
+        idle_timeout,
+        ..NetLimits::for_server(&cfg, &limits)
+    };
+    let identity = TlsIdentity {
+        chain: vec![cert.cert.clone()],
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key.clone())),
+    };
+    RunningServer::start_with(cfg, limits, net, identity).unwrap()
+}
+
+/// Gate M2: a client whose network vanishes (no QUIC close) is dropped after
+/// the idle timeout, its entity despawns, and it can connect again as a
+/// fresh session.
+#[test]
+fn vanished_client_is_dropped_and_can_reconnect() {
+    let cert = dev_cert();
+    let server = start_idle(&cert, Duration::from_secs(1));
+    let direct = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    rt.block_on(async {
+        let link = relay(server.local_addr()).await;
+        let via_relay = ClientConfig {
+            server: link.addr,
+            ..direct.clone()
+        };
+        let mut observer = connect(&direct).await.unwrap();
+        let gone = connect(&via_relay).await.unwrap();
+        let old = (gone.welcome.entity_index, gone.welcome.entity_generation);
+        let old_session = gone.welcome.session_id;
+        let mut seen = false;
+        for _ in 0..30 {
+            if next_full_snapshot(&mut observer.raw).await.1.contains(&old) {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "entity never replicated");
+
+        // The network vanishes; even the close is lost.
+        link.cut.store(true, Ordering::Relaxed);
+        drop(gone);
+        let started = std::time::Instant::now();
+        while next_full_snapshot(&mut observer.raw).await.1.contains(&old) {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "never despawned"
+            );
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "despawn came from the idle timeout"
+        );
+
+        // Network is back: the client connects again as a new session.
+        link.cut.store(false, Ordering::Relaxed);
+        let back = connect(&via_relay).await.unwrap();
+        assert_ne!(back.welcome.session_id, old_session);
+        let new = (back.welcome.entity_index, back.welcome.entity_generation);
+        assert_ne!(new, old);
+        let mut replicated = false;
+        for _ in 0..30 {
+            let keys = next_full_snapshot(&mut observer.raw).await.1;
+            assert!(!keys.contains(&old), "old entity came back");
+            if keys.contains(&new) {
+                replicated = true;
+                break;
+            }
+        }
+        assert!(replicated, "new entity never replicated");
+        back.raw.close().await;
+        observer.raw.close().await;
+    });
+    drop(rt);
+    let m = server.metrics();
+    server.shutdown();
+    assert_eq!(m.rejections, 0);
+}
+
+/// The client repeats a handshake that timed out (lost on the network) with
+/// backoff, and gives up after the last attempt.
+#[test]
+fn handshake_is_retried_after_timeout() {
+    let cert = dev_cert();
+    let server = start(&cert, SessionLimits::default());
+    let rt = runtime();
+    rt.block_on(async {
+        let link = relay(server.local_addr()).await;
+        let cfg = ClientConfig {
+            server: link.addr,
+            timeout: Duration::from_millis(300),
+            ..client_cfg(server.local_addr(), &cert, TOKEN)
+        };
+        let policy = RetryPolicy {
+            max_attempts: 10,
+            base_delay: Duration::from_millis(50),
+            max_delay: Duration::from_millis(200),
+        };
+
+        // Link down for the whole budget: final Timeout after 2 attempts.
+        link.cut.store(true, Ordering::Relaxed);
+        let short = RetryPolicy {
+            max_attempts: 2,
+            ..policy
+        };
+        let err = connect_with_retry(&cfg, &short).await.map(|_| ());
+        assert_eq!(err, Err(ClientError::Timeout));
+
+        // Link comes back while the client is retrying.
+        let cut = link.cut.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            cut.store(false, Ordering::Relaxed);
+        });
+        let conn = connect_with_retry(&cfg, &policy).await.unwrap();
+        assert!(conn.attempts >= 2, "first attempts were lost");
+        conn.raw.close().await;
+    });
+    drop(rt);
+    server.shutdown();
 }

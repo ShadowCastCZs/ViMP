@@ -87,9 +87,9 @@ Herní adaptér (dle S1), resources a sandbox (P2), admin panel (RBAC, MFA, audi
 **Úloha 1** (tenký řez M0–M3: workspace, tick, handshake, QUIC, snapshoty, interpolace, metriky, AOI poloměr, fuzz) je **hotová** 2026-12-09, transport potvrzen spikem (ADR-0001).
 
 Doplnit, co branám a výstupům M0–M3 chybí:
-1. **Ack snapshotů (M3):** zpráva klient → server s potvrzením posledního přijatého ticku; limit, validace, rate limit, negativní testy (skill `new-message`). Základ pro delty v M5. Změna protokolu → nejsilnější model.
-2. **Rozhraní `Transport` (M0, ADR-0001):** QUIC za traitem v serveru i klientovi, tick a validace na něm nezávisí.
-3. **Reconnect a timeout (brána M2):** test opětovného připojení (nová session, stará entita zanikne), klient opakuje handshake i po timeoutu s backoffem; měření přes proxy při 20 % ztrátě.
+1. ✅ **Ack snapshotů (M3):** zpráva klient → server s potvrzením posledního přijatého ticku; limit, validace, rate limit, negativní testy (skill `new-message`). Základ pro delty v M5. Změna protokolu → nejsilnější model.
+2. ✅ **Rozhraní `Transport` (M0, ADR-0001):** QUIC za traitem v serveru i klientovi, tick a validace na něm nezávisí.
+3. ✅ **Reconnect a timeout (brána M2):** test opětovného připojení (nová session, stará entita zanikne), klient opakuje handshake i po timeoutu s backoffem; měření přes proxy při 20 % ztrátě.
 4. **Model hrozeb v1 (M0):** `SECURITY.md` §1 podle skutečného jádra.
 5. **Konfigurační soubor (M0, `AGENTS.md` › Konvence):** soubor + env, bezpečné výchozí hodnoty, validace (pokud zbude čas).
 
@@ -101,6 +101,7 @@ Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní 
 | ADR-001 Transport | **přijato 2026-12-09** ([0001](docs/adr/0001-transport.md)): QUIC přes `quinn`, datagramy + stream, bez 0-RTT; schváleny závislosti `quinn`, `rustls`, crypto backend, `tokio`; **potvrzeno spikem 2026-12-09** (ztráty 1/5/20 %, RTT ~100 ms; netcode záloha nepotřebná) |
 | Dev certifikát pro QUIC | **přijato 2026-12-09**: `rcgen` (backend ring) jen v nástroji `sixm-sim` a v testech, ne v serverovém jádře; crypto backend celého stacku = `ring` (bez TLS 1.2) |
 | Crypto backend: `ring` vs. `aws-lc-rs` | **otevřené**: rustls 0.23.48 označil `ring` za zastaralý (bez post-kvantové výměny klíčů); `aws-lc-rs` potřebuje na Windows build nástroje. Rozhodnout před veřejným testem (P1) |
+| Opakování handshaku | **přijato 2026-12-09**: klient opakuje jen přechodné chyby (`Overloaded`, `HandshakeTimeout`, timeout, přerušené spojení) s exponenciálním backoffem a jitterem, max 8 pokusů; odmítnutí auth/verze/`ServerFull` a chyby TLS jsou konečné. Reconnect = vždy nová session a entita (bez identity hráče nelze starou převzít) |
 | Benchmarky s test tokenem | **přijato 2026-12-09**: profil `perf` (optimalizace jako release, `debug-assertions = true`), takže pojistka `dev-insecure` v release platí dál; jen pro měření, ne pro nasazení |
 | Fuzzing | **přijato 2026-12-09**: `cargo-fuzz` + `libfuzzer-sys` jen v samostatném workspace `fuzz/` (mimo server a klienta), nightly jen pro fuzz; CI job 60 s na Linuxu, `cargo audit` i pro `fuzz/Cargo.lock` (cargo deny ne: licence NCSA u libFuzzer) |
 | Datagramy nad rate limitem | **přijato 2026-12-09**: datagram od klienta nad limitem se zahodí a započítá (`datagram_drops`), **není porušením** – po zotavení QUIC ze ztrát chodí acky v dávkách (bez toho server při 5 % ztrátě odpojoval platné klienty). Zprávy na streamu nad limitem porušením zůstávají. Klient má malý send buffer datagramů (4 KB), zastaralé nehromadí |

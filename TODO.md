@@ -2,10 +2,8 @@
 (max ~30 řádků; hotové smaž nebo sbal)
 
 ## Teď (M0 / Úloha 1)
-- [ ] Skill `fuzz-run`: doplnit krok s DLL AddressSanitizeru na Windows (viz `docs/security-tests.md`; změna konfigurace agenta – potvrdí uživatel)
 - [ ] Další úloha: vybrat z ROADMAP (spike transportu, P1 bezpečnost)
 - [ ] M5: grid místo O(n²) průchodu AOI; delty + kvantizace (64 klientů v jednom bodě = 28,5 kB/s > 20 kB/s)
-- [ ] Skill `bench-report`: upravit na profil `perf` a řádek `METRICS` (změna konfigurace agenta – potvrdí uživatel)
 - [ ] Profil `perf` + `dev-insecure` není release, ale binárka s test tokenem nesmí na veřejný server (SECURITY §3)
 - [ ] Ověřit zpoždění interpolace (4 ticky) na skutečné síti při spiku; upravit ARCHITECTURE §4
 - [ ] Rate limit nových spojení podle IP a ochrana proti opakovanému handshaku (SECURITY §8, P1); lifecycle události se v ticku zpracují bez stropu

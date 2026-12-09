@@ -2,7 +2,8 @@
 (max ~30 řádků; hotové smaž nebo sbal)
 
 ## Teď (M0 / Úloha 1)
-- [ ] Krok 7: bezpečnostní testy (chybný/neúplný/příliš velký paket), fuzz target dekodéru
+- [ ] Skill `fuzz-run`: doplnit krok s DLL AddressSanitizeru na Windows (viz `docs/security-tests.md`; změna konfigurace agenta – potvrdí uživatel)
+- [ ] Další úloha: vybrat z ROADMAP (spike transportu, P1 bezpečnost)
 - [ ] M5: grid místo O(n²) průchodu AOI; delty + kvantizace (64 klientů v jednom bodě = 28,5 kB/s > 20 kB/s)
 - [ ] Skill `bench-report`: upravit na profil `perf` a řádek `METRICS` (změna konfigurace agenta – potvrdí uživatel)
 - [ ] Profil `perf` + `dev-insecure` není release, ale binárka s test tokenem nesmí na veřejný server (SECURITY §3)

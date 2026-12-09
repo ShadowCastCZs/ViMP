@@ -1,0 +1,30 @@
+# Bezpečnostní testy – mapa na SECURITY.md
+
+**Stav:** Úloha 1, krok 7 (9. 12. 2026). U každého P0 požadavku je test, který ho hlídá. Co chybí, je v posledním sloupci nebo v `TODO.md`.
+
+| Požadavek | Kde se testuje |
+|---|---|
+| §14 Fuzzing dekodéru (`cargo-fuzz`), v CI | `fuzz/fuzz_targets/decode.rs` (všechny typy zpráv, oba kanály a směry, skládání streamu); CI job `fuzz` 60 s; lokálně 120 s / ~2 mil. vstupů bez pádu |
+| §14 Chybné pakety | proto `tests/malformed.rs`: `every_bit_flip_of_every_type_never_panics`, `mutated_frames_never_panic`; `frame.rs`: `rejects_unknown_type`, `random_input_never_panics`; server `tick.rs`: `garbage_flood_disconnects_without_touching_world`; `net.rs`: `garbage_messages_lead_to_protocol_violation` |
+| §14 Neúplné pakety | `malformed.rs`: `every_truncation_of_every_type_is_rejected`, `stream_cut_at_any_point_yields_only_complete_frames`; `net.rs`: `hostile_client_does_not_disturb_others` (useknutý `Hello`, ohlášených 4000 B a odpojení) |
+| §14 Příliš velké pakety | `malformed.rs`: `oversized_frames_are_rejected_on_both_channels`; `frame.rs`: `rejects_oversized_frames`, `rejects_payload_over_message_limit`, `stream_buffer_rejects_bad_length_prefix`; `net.rs`: `oversized_datagrams_and_datagram_flood_do_not_break_server` |
+| §7 Max. velikost, žádná alokace podle hodnoty klienta | `snapshot.rs`: `rejects_too_many_entities` (lživá délka bez alokace); `frame.rs`: `rejects_overlong_string_field`, `stream_buffer_has_fixed_capacity` |
+| §7 Ověřený transport, bez 0-RTT, ukončení neplatných spojení | `net.rs`: `client_rejects_untrusted_certificate`, `malformed_framing_closes_only_that_connection`, `silent_client_times_out` |
+| §5 Centrální validace: typ, směr, stav, rozsah | `messages_v2.rs`: `server_messages_rejected_from_client`; `frame.rs`: `rejects_wrong_channel_and_direction`, `rejects_invalid_fields_on_decode_and_encode`; `snapshot.rs`: `rejects_non_finite_and_out_of_range_positions`; `tick.rs`: `version_mismatch_disconnects` |
+| §5 Frekvence | `tick.rs`: `rate_limit_rejects_burst`, `violations_disconnect_before_rate_limit` |
+| §8 Omezené fronty, jeden klient nezastaví tick | `tick.rs`: `inbox_overflow_is_bounded_and_fatal`, `tick_time_with_64_sessions`; `net.rs`: `hostile_client_does_not_disturb_others` (soused dostává snapshoty bez výpadku > 250 ms, 0 přetečení ticku) |
+| §8 Limit neověřených spojení, timeouty | `tick.rs`: `pending_handshakes_are_capped`, `handshake_timeout_disconnects_silent_sessions`, `server_full_and_world_full`; retry token v `net.rs` (každé spojení) |
+| §8 [P1] Rate limit podle IP, opakovaný handshake | **chybí** – `TODO.md` |
+| §3 Dev zkratky nejdou do release | CI: `! cargo check --release … --features dev-insecure`; `config.rs`: `bench_world_needs_dev_insecure`, test tokenu bez featury |
+| §9 Autentizace (dev token) | `auth.rs` unit testy; `net.rs`: `wrong_token_is_rejected` |
+| §6 Nepřeposílat skrytá data (AOI) | `tick.rs` `aoi::position_change_replicates_only_within_radius` |
+| §12 `forbid(unsafe_code)`, žádný `unwrap` na vnějších datech | lints ve workspace (`clippy -D warnings`), `#![forbid(unsafe_code)]` ve všech crates |
+
+## Fuzzing lokálně (Windows)
+```powershell
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz --locked
+$env:PATH = "<VS>\VC\Tools\MSVC\<verze>\bin\Hostx64\x64;" + $env:PATH   # clang_rt.asan_dynamic-x86_64.dll
+cargo +nightly fuzz run decode -- -max_total_time=120
+```
+Bez DLL AddressSanitizeru na PATH skončí běh kódem `0xc0000135`; `-s none` na MSVC nejde slinkovat.

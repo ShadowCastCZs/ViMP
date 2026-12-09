@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/sixm-proto", "crates/sixm-server", "crates/sixm-client", "crates/sixm-sim"]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

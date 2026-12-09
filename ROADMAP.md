@@ -105,6 +105,7 @@ Zatím **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní 
 | Dev certifikát pro QUIC | **přijato 2026-12-09**: `rcgen` (backend ring) jen v nástroji `sixm-sim` a v testech, ne v serverovém jádře; crypto backend celého stacku = `ring` (bez TLS 1.2) |
 | Crypto backend: `ring` vs. `aws-lc-rs` | **otevřené**: rustls 0.23.48 označil `ring` za zastaralý (bez post-kvantové výměny klíčů); `aws-lc-rs` potřebuje na Windows build nástroje. Rozhodnout před veřejným testem (P1) |
 | Benchmarky s test tokenem | **přijato 2026-12-09**: profil `perf` (optimalizace jako release, `debug-assertions = true`), takže pojistka `dev-insecure` v release platí dál; jen pro měření, ne pro nasazení |
+| Fuzzing | **přijato 2026-12-09**: `cargo-fuzz` + `libfuzzer-sys` jen v samostatném workspace `fuzz/` (mimo server a klienta), nightly jen pro fuzz; CI job 60 s na Linuxu, `cargo audit` i pro `fuzz/Cargo.lock` (cargo deny ne: licence NCSA u libFuzzer) |
 | Poskytovatel identity (vlastní účty / Steam / Discord / jiný) | **otevřené**, uzavřít před M8 |
 | ADR-002 Formát serializace zpráv | **přijato 2026-12-09** ([0002](docs/adr/0002-serializace.md)): `postcard` + bounded typy, od M5 bit-packing pro snapshoty (vlastní ADR) |
 | Schopnosti LarpCity/Darner | **neznámé**, zjistí S1 |

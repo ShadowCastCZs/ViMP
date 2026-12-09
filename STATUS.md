@@ -3,15 +3,16 @@
 
 **Aktualizováno:** 9. 12. 2026
 
-- **Milník:** M0–M3 (Úloha 1, kroky 1–6 hotové)
+- **Milník:** M0–M3 – **Úloha 1 hotová** (kroky 0–7)
 - **Dříve:** dokumenty v0.4, prostředí agenta, git (GitHub ShadowCastCZs/ViMP, SHA-256), ADR-0001/0002; krok 1 = workspace, lints, CI, `sixm-proto`; krok 2 = `EntityRegistry`, session (omezená fronta, rate limit, handshake timeout, limit rozpracovaných handshaků), centrální validace, tick loop.
 - **Kroky 3–4 (dříve):** protokol v2/v3, QUIC, `sixm-client`, `sixm-sim`, auth za `dev-insecure`; `Snapshot` v datagramech (48 entit/část, max 16 částí), klientský interpolační buffer (zpoždění 4 ticky 🧪 ze simulace).
 - **Krok 5 (dříve):** `TrafficReport` (B/s na klienta UDP + data, RTT, ztráty), kontrola rozpočtů, řádek `METRICS`, `connect_with_retry`, profil `perf`.
-- **Krok 6:** AOI poloměr (`aoi_radius_m`, výchozí 150 m 🧪, env `SIXM_AOI_RADIUS`, NaN/mimo rozsah odmítnuto); snapshot pro každou session zvlášť: vlastní entita první, při > 768 entitách nejbližší; `Server::set_entity_position` jen pro serverovou simulaci; `bench_world` za `dev-insecure` (`SIXM_BENCH_AREA`: rozmístění + pohyb po kruhu)
-- **Testy:** 106 s `--all-features` (AOI: hranice poloměru, vstup/odchod z oblasti, neplatná pozice, ořez na nejbližší)
+- **Krok 6 (dříve):** AOI poloměr 150 m 🧪, snapshot pro každou session zvlášť, `bench_world` za `dev-insecure`.
+- **Krok 7:** fuzz target `fuzz/decode` (cargo-fuzz, všechny typy zpráv, oba kanály, skládání streamu) – lokálně 120 s, ~2 mil. vstupů, bez pádu; CI job `fuzz` 60 s; testy chybných/neúplných/příliš velkých paketů pro všechny typy (`proto/tests/malformed.rs`) a test útočícího klienta přes QUIC (soused bez výpadku snapshotů); mapa testů na požadavky v `docs/security-tests.md`
+- **Testy:** 114 s `--all-features`
 - **Rozděláno:** –
 - **Blokátory:** –
-- **Další krok:** Úloha 1, krok 7 (bezpečnostní testy, fuzz target dekodéru); spike transportu
+- **Další krok:** spike transportu (ADR-0001 › Ověření), pak další úloha z ROADMAP (M1–M3 zbytek / P1 bezpečnost)
 - **Benchmark AOI (profil `perf`, loopback, 64 klientů, poloměr 150 m, entity se pohybují):**
   | Rozmístění | tick p95 / p99 | down UDP na klienta průměr / max | z toho data |
   |---|---|---|---|

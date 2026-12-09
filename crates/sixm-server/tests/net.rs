@@ -388,3 +388,65 @@ fn metrics_report_tick_time_and_traffic() {
     );
     println!("{traffic:?}");
 }
+
+/// SECURITY.md §8/§12: one client sending incomplete, wrong-direction and
+/// oversized packets (then vanishing mid-frame) neither stalls the tick nor
+/// disturbs a neighbour's snapshot stream, and new clients still join.
+#[test]
+fn hostile_client_does_not_disturb_others() {
+    let cert = dev_cert();
+    let server = start(&cert, SessionLimits::default());
+    let cfg = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    let (max_gap, joined) = rt.block_on(async {
+        let mut good = connect(&cfg).await.unwrap();
+        let mut rejected = 0;
+        good.raw.recv_snapshot(&mut rejected).await.unwrap();
+
+        let attacker = tokio::spawn({
+            let cfg = cfg.clone();
+            async move {
+                let mut raw = RawConnection::open(&cfg).await.unwrap();
+                // Truncated Hello inside a correctly sized frame.
+                raw.send_raw(&[0, 3, MessageType::Hello as u8, 0x01, 0x00])
+                    .await
+                    .unwrap();
+                for _ in 0..200 {
+                    // Server→client types and junk as datagrams.
+                    let _ = raw.send_datagram(&[MessageType::Snapshot as u8, 1, 2, 3]);
+                    let _ = raw.send_datagram(&[MessageType::Welcome as u8]);
+                    let _ = raw.send_datagram(&[]);
+                    let _ = raw.send_datagram(&[0xFF; 1200]);
+                }
+                // Announce 4000 bytes, send 10, then disappear.
+                let _ = raw.send_raw(&[0x0F, 0xA0]).await;
+                let _ = raw.send_raw(&[0xAB; 10]).await;
+                raw.close().await;
+            }
+        });
+
+        let mut last = tokio::time::Instant::now();
+        let mut max_gap = Duration::ZERO;
+        let until = last + Duration::from_millis(1500);
+        while tokio::time::Instant::now() < until {
+            good.raw.recv_snapshot(&mut rejected).await.unwrap();
+            let now = tokio::time::Instant::now();
+            max_gap = max_gap.max(now - last);
+            last = now;
+        }
+        attacker.await.unwrap();
+        assert_eq!(rejected, 0);
+        let joined = connect(&cfg).await.map(|c| c.welcome.protocol_version);
+        good.raw.close().await;
+        (max_gap, joined)
+    });
+    drop(rt);
+    let state = server.shutdown().unwrap();
+    assert_eq!(joined, Ok(PROTOCOL_VERSION));
+    // 30 Hz = 33 ms between snapshots; allow scheduling noise, not a stall.
+    assert!(
+        max_gap < Duration::from_millis(250),
+        "snapshot gap {max_gap:?}"
+    );
+    assert_eq!(state.overruns(), 0);
+}

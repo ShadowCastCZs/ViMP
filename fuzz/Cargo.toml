@@ -1,0 +1,25 @@
+# libFuzzer targets for the protocol decoder (SECURITY.md §14, P0).
+# Separate workspace: libfuzzer-sys (unsafe + C++ libFuzzer) never enters the
+# server or client dependency graph. Run: cargo +nightly fuzz run decode
+[package]
+name = "sixm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sixm-proto = { path = "../crates/sixm-proto" }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

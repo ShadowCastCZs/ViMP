@@ -12,7 +12,7 @@ env:
   CARGO_TERM_COLOR: always
 
 # The repository uses the SHA-256 object format. actions/checkout initialises a
-# SHA-1 repository and cannot fetch from it, so both jobs check out manually.
+# SHA-1 repository and cannot fetch from it, so all jobs check out manually.
 # The token is passed per command (not stored in .git/config) and masked.
 
 jobs:
@@ -60,3 +60,28 @@ jobs:
           tool: cargo-deny,cargo-audit
       - run: cargo deny check
       - run: cargo audit
+      # Fuzz workspace (dev tooling only) has its own lockfile.
+      - run: cargo audit --file fuzz/Cargo.lock
+
+  # SECURITY.md §14 (P0): short libFuzzer run of the protocol decoder on every
+  # push; longer runs locally with the fuzz-run skill.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" fetch -q --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --oneline
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - run: cargo +nightly fuzz run decode -- -max_total_time=60
+

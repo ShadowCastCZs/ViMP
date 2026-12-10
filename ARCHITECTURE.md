@@ -47,7 +47,7 @@ Synchronizovat hráče a entity s nízkou latencí, omezeným provozem a předv�
 - **Interpolace:** vzdálené entity se zobrazují z bufferu snapshotů se zpožděním 4 snapshot intervaly (≈ 133 ms při 30 Hz; simulace i spike ADR-0001: ≤ 0,04 % zastavení do 5 % ztráty, 0,7 % při 20 %) 🧪 do M7. Extrapolace jen omezeně.
 - **Čas:** všechny zprávy nesou číslo ticku. Klient odhaduje serverový tick z RTT.
 - **Entity ID:** `index + generation`, aby nešlo omylem (nebo úmyslně) adresovat znovu použité ID.
-- **Interest management (AOI):** spatial grid. Klient dostává jen relevantní okolí, interakce a skupiny. AOI je zároveň ochrana proti ESP/wallhackům: klient nikdy nedostane to, co nemá vidět.
+- **Interest management (AOI):** spatial grid (`sixm-server::aoi`: vodorovné buňky o straně poloměru AOI, přestavba jednou za tick, dotaz přes 3 × 3 buňky; výběr nejbližších při přeplnění v O(n), vlastní entita vždy). Klient dostává jen relevantní okolí, interakce a skupiny. AOI je zároveň ochrana proti ESP/wallhackům: klient nikdy nedostane to, co nemá vidět.
 - **Delta snapshots:** posílají se změny proti poslednímu potvrzenému (ack) snapshotu klienta, ne celý svět. Pozice se kvantizují (relativně k buňce).
 - **Prioritní replikace:** každý klient má v ticku byte budget. Entity s vyšší relevancí a delší dobou od poslední aktualizace jdou první.
 - **Různé frekvence:** hráč, vozidlo, NPC AI, inventář a kosmetika mají každé svůj update rate.

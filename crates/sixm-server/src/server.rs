@@ -15,6 +15,7 @@ use sixm_proto::{
     Welcome, encode_frame,
 };
 
+use crate::aoi::SpatialGrid;
 use crate::config::ServerConfig;
 use crate::entity::{EntityId, EntityRegistry};
 use crate::metrics::{LatencySummary, LatencyWindow};
@@ -331,30 +332,19 @@ impl Server {
                 position: e.position,
             })
             .collect();
-        let radius_sq = f64::from(self.cfg.aoi_radius_m).powi(2);
-        let max_entities = Snapshot::MAX_ENTITIES.saturating_mul(usize::from(Snapshot::MAX_PARTS));
+        let radius = self.cfg.aoi_radius_m;
+        let grid = SpatialGrid::build(all.iter().map(|s| s.position), radius);
+        let mut candidates = Vec::new();
         for (session, own) in receivers {
             let Some(center) = self.world.get(own).map(|e| e.position) else {
                 continue;
             };
-            let is_own = |s: &EntityState| {
-                s.entity_index == own.index && s.entity_generation == own.generation
-            };
-            let mut visible: Vec<(f64, EntityState)> = all
-                .iter()
-                .map(|s| (distance_sq(center, s.position), *s))
-                .filter(|(d, s)| is_own(s) || *d <= radius_sq)
-                .collect();
-            if visible.len() > max_entities {
+            grid.candidates(center, &mut candidates);
+            let (states, truncated) =
+                select_visible(&all, candidates.iter().copied(), center, own, radius);
+            if truncated {
                 self.snapshot_truncations = self.snapshot_truncations.saturating_add(1);
-                visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                visible.truncate(max_entities);
             }
-            // Own entity first so it survives any later per-part loss logic.
-            if let Some(pos) = visible.iter().position(|(_, s)| is_own(s)) {
-                visible.swap(0, pos);
-            }
-            let states: Vec<EntityState> = visible.into_iter().map(|(_, s)| s).collect();
             let mut last_input = None;
             if let Some(s) = self.sessions.get_mut(&session) {
                 s.last_sent_tick = Some(self.tick);
@@ -538,6 +528,47 @@ fn push_frame<M: Message>(out: &mut Vec<Outbound>, session: SessionId, channel: 
     }
 }
 
+/// A session's view: the own entity first, then candidates (indices into
+/// `all`, any order) within `radius` of `center`. If more than one snapshot
+/// can carry, the nearest are kept (ties at the cut-off in any order) and
+/// the own entity always stays. Order after the first entry is unspecified.
+/// Returns whether entities were cut off.
+fn select_visible(
+    all: &[EntityState],
+    candidates: impl Iterator<Item = usize>,
+    center: [f32; 3],
+    own: EntityId,
+    radius: f32,
+) -> (Vec<EntityState>, bool) {
+    let radius_sq = f64::from(radius).powi(2);
+    let max_entities = Snapshot::MAX_ENTITIES.saturating_mul(usize::from(Snapshot::MAX_PARTS));
+    let is_own =
+        |s: &EntityState| s.entity_index == own.index && s.entity_generation == own.generation;
+    let mut own_state = None;
+    let mut others: Vec<(f64, EntityState)> = Vec::new();
+    for s in candidates.filter_map(|i| all.get(i)) {
+        if is_own(s) {
+            own_state = Some(*s);
+            continue;
+        }
+        let d = distance_sq(center, s.position);
+        if d <= radius_sq {
+            others.push((d, *s));
+        }
+    }
+    let room = max_entities.saturating_sub(usize::from(own_state.is_some()));
+    let truncated = others.len() > room;
+    if truncated {
+        // O(n) partition instead of a full sort.
+        others.select_nth_unstable_by(room, |a, b| a.0.total_cmp(&b.0));
+        others.truncate(room);
+    }
+    let mut view = Vec::with_capacity(others.len().saturating_add(1));
+    view.extend(own_state);
+    view.extend(others.into_iter().map(|(_, s)| s));
+    (view, truncated)
+}
+
 fn distance_sq(a: [f32; 3], b: [f32; 3]) -> f64 {
     a.iter()
         .zip(b.iter())
@@ -625,6 +656,145 @@ fn apply(
                     None
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn world(n: u32, spread: f32, seed: u64) -> Vec<EntityState> {
+        let mut st = seed;
+        let mut unit = || (xorshift(&mut st) % 1_000_001) as f32 / 1_000_000.0 - 0.5;
+        (0..n)
+            .map(|i| EntityState {
+                entity_index: i,
+                entity_generation: 1,
+                position: [unit() * spread, unit() * spread, unit() * 20.0],
+            })
+            .collect()
+    }
+
+    fn sorted(v: &[EntityState]) -> Vec<(u32, u32)> {
+        let mut keys: Vec<_> = v
+            .iter()
+            .map(|s| (s.entity_index, s.entity_generation))
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// The grid must give the same view as the full scan: same entities,
+    /// own entity first, same truncation, independent of candidate order.
+    #[test]
+    fn grid_view_equals_full_scan() {
+        let cases = [
+            (300u32, 1000.0f32, 150.0f32),
+            (300, 300.0, 150.0),
+            (900, 50.0, 150.0), // > 768 visible: truncation path
+            (400, 2000.0, 37.5),
+            (200, 10.0, 1.0),
+            (100, 0.0, 150.0), // all in one point
+        ];
+        let mut candidates = Vec::new();
+        for (seed, (n, spread, radius)) in (1u64..).zip(cases) {
+            let mut all = world(n, spread, seed);
+            // Entities exactly on cell boundaries and at negative multiples.
+            if let Some(e) = all.get_mut(0) {
+                e.position = [radius, -radius, 0.0];
+            }
+            if let Some(e) = all.get_mut(1) {
+                e.position = [-2.0 * radius, 2.0 * radius, 0.0];
+            }
+            let grid = SpatialGrid::build(all.iter().map(|s| s.position), radius);
+            for own_state in &all {
+                let own = EntityId {
+                    index: own_state.entity_index,
+                    generation: own_state.entity_generation,
+                };
+                let center = own_state.position;
+                grid.candidates(center, &mut candidates);
+                let fast = select_visible(&all, candidates.iter().copied(), center, own, radius);
+                let full = select_visible(&all, 0..all.len(), center, own, radius);
+                let reversed = select_visible(&all, (0..all.len()).rev(), center, own, radius);
+                for (name, view) in [("grid", &fast), ("reversed", &reversed)] {
+                    assert_eq!(view.1, full.1, "{name}: truncation");
+                    assert_eq!(view.0.first(), full.0.first(), "{name}: own first");
+                    assert_eq!(view.0.len(), full.0.len(), "{name}: size");
+                    if !full.1 {
+                        assert_eq!(
+                            sorted(&view.0),
+                            sorted(&full.0),
+                            "{name}: n {n}, radius {radius}"
+                        );
+                    }
+                }
+                if full.1 {
+                    // Truncated: every kept entity is at least as near as
+                    // every dropped one.
+                    let kept: std::collections::HashSet<_> = sorted(&full.0).into_iter().collect();
+                    let d = |s: &EntityState| distance_sq(center, s.position);
+                    let farthest_kept = full.0.iter().skip(1).map(d).fold(0.0, f64::max);
+                    let nearest_dropped = all
+                        .iter()
+                        .filter(|s| !kept.contains(&(s.entity_index, s.entity_generation)))
+                        .map(d)
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(farthest_kept <= nearest_dropped);
+                }
+                assert_eq!(full.0.first(), Some(own_state));
+            }
+        }
+    }
+
+    /// AOI selection cost: grid vs full scan for 1024 viewers over growing
+    /// worlds (5 km square). Run with `--profile perf -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn grid_scaling_benchmark() {
+        for n in [1024u32, 4096, 16_384] {
+            let all = world(n, 5000.0, 7);
+            let viewers: Vec<_> = all.iter().take(1024).copied().collect();
+            let radius = 150.0;
+            let mut candidates = Vec::new();
+            let mut kept = 0usize;
+            let t = std::time::Instant::now();
+            let grid = SpatialGrid::build(all.iter().map(|s| s.position), radius);
+            for v in &viewers {
+                let own = EntityId {
+                    index: v.entity_index,
+                    generation: v.entity_generation,
+                };
+                grid.candidates(v.position, &mut candidates);
+                kept += select_visible(&all, candidates.iter().copied(), v.position, own, radius)
+                    .0
+                    .len();
+            }
+            let with_grid = t.elapsed();
+            let t = std::time::Instant::now();
+            for v in &viewers {
+                let own = EntityId {
+                    index: v.entity_index,
+                    generation: v.entity_generation,
+                };
+                kept += select_visible(&all, 0..all.len(), v.position, own, radius)
+                    .0
+                    .len();
+            }
+            let full = t.elapsed();
+            println!(
+                "GRID {n:>6} entities, 1024 viewers: grid {with_grid:?}, full scan {full:?} ({kept})"
+            );
         }
     }
 }

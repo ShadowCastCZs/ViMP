@@ -973,3 +973,69 @@ mod violation_score {
         );
     }
 }
+
+/// Tick-time benchmark of snapshot building (AOI + encoding) for many
+/// players. Run: `cargo test --profile perf -p sixm-server --features
+/// dev-insecure --test tick aoi_benchmark -- --ignored --nocapture`.
+mod aoi_benchmark {
+    use super::*;
+
+    fn world(players: u16, spread_m: f32) -> (Server, Vec<SessionId>) {
+        let mut s = Server::new(
+            config(players),
+            SessionLimits::default(),
+            u32::from(players),
+        );
+        let now = Instant::now();
+        let mut ids = Vec::new();
+        while ids.len() < usize::from(players) {
+            for _ in 0..16 {
+                if ids.len() == usize::from(players) {
+                    break;
+                }
+                ids.push(join(&mut s, now));
+            }
+            s.tick();
+            let _ = s.take_outgoing();
+        }
+        // Deterministic spread over a square (golden-ratio sequence).
+        for (i, id) in ids.iter().enumerate() {
+            let entity = s.session(*id).unwrap().entity.unwrap();
+            let u = (i as f32 * 0.618_034).fract() - 0.5;
+            let v = (i as f32 * 0.754_878).fract() - 0.5;
+            assert!(s.set_entity_position(entity, [u * spread_m, v * spread_m, 0.0]));
+        }
+        (s, ids)
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn aoi_benchmark() {
+        for players in [64u16, 256, 1024] {
+            for (name, spread) in [("1000 m", 1000.0), ("300 m", 300.0), ("point", 0.0)] {
+                let (mut s, _) = world(players, spread);
+                let mut times = Vec::new();
+                let mut bytes = 0usize;
+                for _ in 0..60 {
+                    let t = Instant::now();
+                    s.tick();
+                    times.push(t.elapsed());
+                    bytes += s
+                        .take_outgoing()
+                        .iter()
+                        .map(|o| o.frame.len())
+                        .sum::<usize>();
+                }
+                times.sort_unstable();
+                let p50 = times[times.len() / 2];
+                let p99 = times[times.len() * 99 / 100];
+                println!(
+                    "AOI {players:>5} players {name:>7}: tick p50 {:>8.1} us, p99 {:>8.1} us, {:>6} B/tick per client",
+                    p50.as_secs_f64() * 1e6,
+                    p99.as_secs_f64() * 1e6,
+                    bytes / 60 / usize::from(players)
+                );
+            }
+        }
+    }
+}

@@ -10,6 +10,7 @@
 #[cfg(all(feature = "dev-insecure", not(debug_assertions)))]
 compile_error!("the `dev-insecure` feature must not be enabled in release builds");
 
+pub mod aoi;
 pub mod auth;
 #[cfg(feature = "dev-insecure")]
 pub mod bench_world;

@@ -3,7 +3,7 @@
 
 **Aktualizováno:** 10. 12. 2026
 
-- **Milník:** M0–M4 jádro – **Úlohy 1, 2 a 3 hotové**. **Zvolena Úloha 4 (M5: grid, kvantizace, delty, byte budget)**, kroky v ROADMAP. **Další krok:** Úloha 4, krok 1 (spatial grid)
+- **Milník:** M0–M4 jádro – **Úlohy 1, 2 a 3 hotové**. **Zvolena Úloha 4 (M5: grid, kvantizace, delty, byte budget)**, kroky v ROADMAP. **Krok 1 hotový:** `aoi::SpatialGrid` + `select_visible` (test shody s průchodem všemi entitami vč. přeplnění a hranic buněk). Výběr AOI pro 1024 diváků: 1k entit 0,6 vs 1,0 ms, 4k 1,1 vs 3,8 ms, 16k 2,4 vs 14,6 ms (grid vs průchod). Tick s 1024 hráči: 1000 m p99 3,0 ms (dřív 4,6), bod 17 ms (dřív 14,8; dominuje kódování, řeší kroky 3–4). Opravena skrytá chyba: při > 768 entitách ve stejné vzdálenosti mohl ořez vyhodit vlastní entitu. **Další krok:** Úloha 4, krok 2 (kvantizace, protokol v6)
 - **Úloha 1 (2026-12-09):** workspace, lints, CI (fmt, clippy, test, deny, audit, fuzz), `sixm-proto` (bounded postcard), tick loop, session a centrální validace, QUIC (`quinn`, TLS 1.3, retry token, bez 0-RTT), `sixm-client`, `sixm-sim`, snapshoty v datagramech, interpolace (4 ticky 🧪), metriky (`METRICS`), AOI 150 m 🧪, `bench_world`, fuzz `decode`, mapa testů `docs/security-tests.md`. Spike transportu: QUIC potvrzen (ADR-0001)
 - **Úloha 2 (2026-12-10):** `SnapshotAck` (v4), `Transport` traity (server i klient, paměťový transport), reconnect + retry handshaku po timeoutu (`RetryPolicy`), model hrozeb v1 (`SECURITY.md` §1, H1–H16), oprava H4 (kvóta spojení ve frontě do ticku), konfigurační soubor `SIXM_CONFIG`
 - **Úloha 3 (M4, 2026-12-10):**
@@ -19,6 +19,6 @@
   | proxy, 5 % ztráta | 0 / 40 728 | – | 0 | 2,6 kB/s | 132 µs |
   | proxy, 20 % ztráta (2 běhy) | 0,07–0,10 % | 0,15 / 0,45 / 0,45 m | 0 | 2,1 kB/s | 148 µs |
   Hypotéza ROADMAP splněna (bez ztráty 0 korekcí, při 5 % p99 ≤ 0,5 m – dokonce 0 korekcí). Korekce při 20 % = vstup ztracený za hranicí redundance (4+ datagramy po sobě); všechny se vyhladily bez skoku. Upload v rozpočtu 5 kB/s. Nepotvrzených vstupů na konci max. 7–9 (≈ RTT).
-- **Testy:** 125 výchozí, 190 s `--all-features`
+- **Testy:** 128 výchozí, 193 s `--all-features`
 - **Rozděláno:** – · **Blokátory:** –
 - **Benchmark AOI (loopback, 64 klientů, 150 m):** čtverec 1000 m: tick p99 132 µs, down 3,4 kB/s; 300 m: 14,2 kB/s; všichni v jednom bodě: **28,5 kB/s ⚠** (> 20 kB/s, vyřeší delty a kvantizace v M5)

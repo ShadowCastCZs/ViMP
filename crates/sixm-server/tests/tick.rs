@@ -286,7 +286,12 @@ fn snapshot_splits_into_datagram_parts() {
     // one point so each quantized entry is tiny: the count cap splits.
     const PLAYERS: usize = 150;
     let now = Instant::now();
-    let mut s = server(PLAYERS as u16, PLAYERS as u32);
+    // No byte budget: this is about splitting, not prioritizing.
+    let limits = SessionLimits {
+        snapshot_budget_bps: u32::MAX,
+        ..SessionLimits::default()
+    };
+    let mut s = Server::new(config(PLAYERS as u16), limits, PLAYERS as u32);
     let mut ids = Vec::new();
     while ids.len() < PLAYERS {
         for _ in 0..10 {
@@ -335,7 +340,12 @@ mod aoi {
             aoi_radius_m: radius,
             ..config(max_clients)
         };
-        Server::new(cfg, SessionLimits::default(), 4096)
+        // No byte budget: these tests check who is in the view.
+        let limits = SessionLimits {
+            snapshot_budget_bps: u32::MAX,
+            ..SessionLimits::default()
+        };
+        Server::new(cfg, limits, 4096)
     }
 
     /// Joins `n` sessions (respecting the pending-handshake cap) and returns
@@ -1047,9 +1057,15 @@ mod aoi_benchmark {
         for players in [64u16, 1024] {
             for (name, spread) in [("300 m", 300.0), ("point", 0.0)] {
                 for moving_every in [1usize, 8] {
-                    for history in [0usize, 32] {
+                    let default_budget = SessionLimits::default().snapshot_budget_bps;
+                    for (mode, history, budget) in [
+                        ("full ", 0usize, u32::MAX),
+                        ("delta", 32, u32::MAX),
+                        ("budgt", 32, default_budget),
+                    ] {
                         let limits = SessionLimits {
                             delta_history: history,
+                            snapshot_budget_bps: budget,
                             ..SessionLimits::default()
                         };
                         let (mut s, ids) = world_with(players, spread, limits);
@@ -1091,7 +1107,7 @@ mod aoi_benchmark {
                         let p50 = times[times.len() / 2];
                         let p99 = times[times.len() * 99 / 100];
                         println!(
-                            "DELTA {players:>5} {name:>6} moving 1/{moving_every} history {history:>2}: tick p50 {:>8.1} us, p99 {:>8.1} us, {:>6} B/tick per client",
+                            "DELTA {players:>5} {name:>6} moving 1/{moving_every} {mode}: tick p50 {:>8.1} us, p99 {:>8.1} us, {:>6} B/tick per client",
                             p50.as_secs_f64() * 1e6,
                             p99.as_secs_f64() * 1e6,
                             bytes / 60 / usize::from(players)
@@ -1266,5 +1282,116 @@ mod delta {
         }
         assert_eq!(got, want);
         assert_eq!(s.session(observer).unwrap().violations, 0);
+    }
+
+    /// Úloha 4, krok 4: with a byte budget far below the changes, lossy
+    /// delivery and late acks, the client never shows an entity at an older
+    /// position than before, and catches up exactly once motion stops.
+    #[test]
+    fn budget_never_shows_older_state_and_converges() {
+        let mut now = Instant::now();
+        let limits = SessionLimits {
+            snapshot_budget_bps: 1_500, // 50 B per tick at 30 Hz
+            ..SessionLimits::default()
+        };
+        let mut s = Server::new(config(16), limits, 64);
+        let ids: Vec<SessionId> = (0..12).map(|_| join(&mut s, now)).collect();
+        s.tick();
+        let _ = s.take_outgoing();
+        let entities: Vec<_> = ids
+            .iter()
+            .map(|id| s.session(*id).unwrap().entity.unwrap())
+            .collect();
+        let observer = ids[0];
+        s.set_entity_position(entities[0], [0.0, 0.0, 0.0]);
+        // y encodes the step of the position: 0.25 m per step from 1 m (the
+        // spawn point, y = 0, decodes as a step before all others).
+        let y_of = |step: u32| 1.0 + step as f32 * 0.25;
+        let step_of = |y: f32| ((y - 1.0) / 0.25).round() as i64;
+        let mut client = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
+        let mut acks: VecDeque<(u32, u64)> = VecDeque::new();
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut shown: HashMap<(u32, u32), i64> = HashMap::new();
+        let mut checked = 0;
+        let mut last_checked = None;
+        let moving_steps = 150u32;
+        for step in 0..moving_steps + 90 {
+            let lossy = step < moving_steps;
+            if lossy {
+                for (k, e) in entities.iter().enumerate().skip(1) {
+                    s.set_entity_position(*e, [k as f32 * 5.0 - 30.0, y_of(step), 0.0]);
+                }
+            }
+            now += Duration::from_millis(33);
+            let snaps = tick_snaps(&mut s);
+            // The other players ack everything at once (lossless), so the
+            // deferred age below is the observer's alone.
+            for id in &ids[1..] {
+                s.receive(*id, Channel::Datagram, &ack_bytes(s.tick_count()), now);
+            }
+            for (snap, _) in snaps.get(&observer).into_iter().flatten() {
+                if lossy && rand() % 5 == 0 {
+                    continue;
+                }
+                client.insert(snap);
+            }
+            if let Some(ack) = client.ack() {
+                if !lossy || rand() % 5 != 0 {
+                    acks.push_back((step + 3, ack.last_tick));
+                }
+                // Newest complete tick: no entity may go back in time.
+                if last_checked != Some(ack.last_tick) {
+                    last_checked = Some(ack.last_tick);
+                    for (key, p) in client.sample(ack.last_tick as f64) {
+                        if key == (entities[0].index, entities[0].generation) {
+                            continue;
+                        }
+                        let t = step_of(p[1]);
+                        let prev = shown.insert(key, t);
+                        assert!(
+                            prev.is_none_or(|prev| prev <= t),
+                            "{key:?} went back from {prev:?} to {t}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+            while acks.front().is_some_and(|(due, _)| *due <= step) {
+                let (_, tick) = acks.pop_front().unwrap();
+                s.receive(observer, Channel::Datagram, &ack_bytes(tick), now);
+            }
+        }
+        assert!(
+            s.deferred_changes() > 1000,
+            "budget was binding: {}",
+            s.deferred_changes()
+        );
+        // 11 moving entities, ~50 B a tick shared with repeats while acks
+        // lag (3 steps + loss): no change waits much past `max_stale` (1 s).
+        let worst = s.take_max_deferred_age();
+        assert!(worst <= 45, "max deferred age {worst} ticks");
+        assert!(checked > 500, "{checked}");
+        let latest = client.latest_tick().unwrap();
+        assert!(client.is_complete(latest));
+        let got = client.sample(latest as f64);
+        let want: std::collections::BTreeMap<_, _> = entities
+            .iter()
+            .map(|e| {
+                let p = s.entity(*e).unwrap().position;
+                let p = if *e == entities[0] {
+                    p
+                } else {
+                    p.map(|c| dequantize(quantize(c).unwrap()))
+                };
+                ((e.index, e.generation), p)
+            })
+            .collect();
+        assert_eq!(got, want);
     }
 }

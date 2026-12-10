@@ -12,7 +12,7 @@ use sixm_movement::{MoveParams, MoveState, step};
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME};
 use sixm_proto::{
     BoundedVec, Channel, Disconnect, EntityRef, EntityState, MAX_COORD, Message, PROTOCOL_VERSION,
-    QuantEntity, Snapshot, Welcome, encode_frame, quantize,
+    QUANT_PER_M, QuantEntity, Snapshot, Welcome, encode_frame, quantize,
 };
 
 use crate::aoi::SpatialGrid;
@@ -88,6 +88,11 @@ pub struct Server {
     snapshot_truncations: u64,
     /// Snapshots sent as a delta against an acked base (protocol v7).
     delta_snapshots: u64,
+    /// Entity changes deferred by the byte budget, since start.
+    deferred_changes: u64,
+    /// Longest a deferred change had been outdated, in ticks, since the
+    /// last [`Server::take_max_deferred_age`].
+    max_deferred_age: u64,
     datagram_drops: u64,
     /// Inputs dropped because a client sent faster than the tick.
     input_overflows: u64,
@@ -118,6 +123,8 @@ impl Server {
             outgoing: Vec::new(),
             snapshot_truncations: 0,
             delta_snapshots: 0,
+            deferred_changes: 0,
+            max_deferred_age: 0,
             datagram_drops: 0,
             input_overflows: 0,
             move_params,
@@ -349,6 +356,19 @@ impl Server {
         let grid = SpatialGrid::build(all.iter().map(|s| s.position), radius);
         let mut candidates = Vec::new();
         let mut spare: Vec<SentEntity> = Vec::new();
+        let mut current: Vec<SentEntity> = Vec::new();
+        let mut scratch = PlanScratch::default();
+        let tick = self.tick;
+        let rate = u64::from(self.cfg.tick_rate_hz.max(1));
+        let stale_ms = u64::try_from(self.limits.max_stale.as_millis()).unwrap_or(u64::MAX);
+        let budget = Budget {
+            tick,
+            bytes: usize::try_from(u64::from(self.limits.snapshot_budget_bps) / rate)
+                .unwrap_or(usize::MAX),
+            stale_ticks: (stale_ms.saturating_mul(rate) / 1000).max(1),
+            radius_q: f64::from(radius) * QUANT_PER_M,
+            near_q: NEAR_M * QUANT_PER_M,
+        };
         for (session, own) in receivers {
             let Some(center) = self.world.get(own).map(|e| e.position) else {
                 continue;
@@ -371,7 +391,6 @@ impl Server {
             let Some(origin) = quantize_point(center) else {
                 continue;
             };
-            let mut current = std::mem::take(&mut spare);
             current.clear();
             current.extend(others.iter().filter_map(|i| {
                 let s = all.get(*i)?;
@@ -379,6 +398,7 @@ impl Server {
                 Some(SentEntity {
                     key: SentEntity::key_of(s.entity_index, s.entity_generation),
                     q,
+                    sent_tick: tick,
                 })
             }));
             current.sort_unstable_by_key(|e| e.key);
@@ -392,26 +412,35 @@ impl Server {
                 origin,
                 own: own_state,
             };
-            let tick = self.tick;
             let base = s.delta_base().filter(|b| {
                 tick.checked_sub(b.tick)
                     .is_some_and(|age| (1..=Snapshot::MAX_BASE_AGE).contains(&age))
             });
-            let (frames, exact) = encode_snapshot(&header, &current, base);
-            if base.is_some() {
+            let mut view = std::mem::take(&mut spare);
+            let stats = plan_changes(
+                &current,
+                base,
+                s.last_view(),
+                origin,
+                &budget,
+                &mut scratch,
+                &mut view,
+            );
+            let base_tick = base.map(|b| b.tick);
+            let (frames, exact) = encode_snapshot(&header, &scratch.changes, base_tick);
+            if base_tick.is_some() {
                 self.delta_snapshots = self.delta_snapshots.saturating_add(1);
             }
+            self.deferred_changes = self.deferred_changes.saturating_add(stats.deferred);
+            self.max_deferred_age = self.max_deferred_age.max(stats.max_deferred_age);
             if exact {
                 spare = s
-                    .record_sent(SentView {
-                        tick,
-                        others: current,
-                    })
+                    .record_sent(SentView { tick, others: view })
                     .unwrap_or_default();
             } else {
-                // The client may hold something else than `current`.
+                // The client may hold something else than the planned view.
                 s.clear_sent();
-                spare = current;
+                spare = view;
             }
             for frame in frames {
                 self.outgoing.push(Outbound {
@@ -540,6 +569,17 @@ impl Server {
         self.delta_snapshots
     }
 
+    /// Entity changes deferred by the byte budget since start.
+    pub fn deferred_changes(&self) -> u64 {
+        self.deferred_changes
+    }
+
+    /// Longest (in ticks) a deferred change had been outdated on its client
+    /// since the previous call; resets the window.
+    pub fn take_max_deferred_age(&mut self) -> u64 {
+        std::mem::take(&mut self.max_deferred_age)
+    }
+
     pub fn tick_count(&self) -> u64 {
         self.tick
     }
@@ -656,6 +696,7 @@ struct SnapshotHeader {
 }
 
 /// One change of the view against the base (protocol v7).
+#[derive(Debug, Clone, Copy)]
 enum Change {
     /// Not in the base (or no base): offset from `origin`.
     Added(QuantEntity),
@@ -665,6 +706,9 @@ enum Change {
 }
 
 impl Change {
+    /// Smallest encoded `Added`/`Moved` (five one-byte varints).
+    const MIN_ENTITY_SIZE: usize = 5;
+
     fn size(&self) -> usize {
         match self {
             Self::Added(e) | Self::Moved(e) => quant_entity_size(e),
@@ -706,90 +750,282 @@ impl Part {
     }
 }
 
-/// Changes of `current` against `base` (both sorted by key); without a base
-/// every entity is `Added`. Returns `false` if an offset did not fit (only
-/// possible on a bug: all positions are within ±`MAX_QUANT`).
-fn diff_views(
+/// Entities closer than this weigh the same in the priority. 🧪
+const NEAR_M: f64 = 10.0;
+/// Puts outdated changes before all fresher ones (normal scores stay far
+/// below: age < `stale_ticks` times a weight of at most radius / near).
+/// Among outdated ones only the age counts.
+const STALE_BOOST: f64 = 1e12;
+
+/// Replication policy of one tick: byte budget and priorities (Úloha 4,
+/// krok 4).
+#[derive(Debug, Clone, Copy)]
+struct Budget {
+    tick: u64,
+    /// Snapshot payload for prioritized changes.
+    bytes: usize,
+    /// Changes outdated this many ticks go before all fresher ones.
+    stale_ticks: u64,
+    /// AOI radius and [`NEAR_M`] in quantization units.
+    radius_q: f64,
+    near_q: f64,
+}
+
+impl Budget {
+    /// Priority of a change: how long the client's copy may be outdated,
+    /// weighted by closeness (near entities update up to radius / near
+    /// times as often). Anything outdated `stale_ticks` comes first, oldest
+    /// first whatever the distance, so no entity waits longer than
+    /// `stale_ticks` plus one round over the stale ones.
+    #[allow(clippy::cast_precision_loss)] // ticks and distances stay small
+    fn priority(&self, age: u64, q: [i32; 3], origin: [i32; 3]) -> f64 {
+        let d_sq: f64 = q
+            .iter()
+            .zip(origin)
+            .map(|(a, b)| (f64::from(*a) - f64::from(b)).powi(2))
+            .sum();
+        if age >= self.stale_ticks {
+            return STALE_BOOST + age as f64;
+        }
+        let weight = self.radius_q / d_sq.sqrt().max(self.near_q);
+        (age as f64 + 1.0) * weight
+    }
+}
+
+/// What a plan left for later.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PlanStats {
+    /// Changes not sent this tick (over the budget).
+    deferred: u64,
+    /// Ticks the oldest of them has been outdated on the client.
+    max_deferred_age: u64,
+}
+
+/// A change the budget may defer.
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    /// Index into `current`.
+    cur: usize,
+    /// The current value.
+    change: Change,
+    /// Bytes on top of what is already counted (a refresh of a repeat:
+    /// only its size beyond the repeat's, often 0).
+    size: usize,
+    score: f64,
+    age: u64,
+    /// Sent after the base: if not refreshed, this value is repeated.
+    repeat: Option<(Change, SentEntity)>,
+}
+
+/// Buffers reused by every session of a tick.
+#[derive(Default)]
+struct PlanScratch {
+    changes: Vec<Change>,
+    candidates: Vec<Candidate>,
+    /// Per `current` index: the view entry if this snapshot carries it.
+    carried: Vec<Option<SentEntity>>,
+}
+
+/// Chooses this tick's changes of `current` against `base` (both sorted by
+/// key) and writes the view the client will hold after it (= base + chosen
+/// changes) to `view`.
+///
+/// - Removals always go (cheap; otherwise the client shows ghosts).
+/// - A value sent after the base (in `last`, the newest view, with a newer
+///   `sent_tick`) always goes again, so the client never falls back to an
+///   older state than it may already show. It is repeated as it was (same
+///   `sent_tick`), so once the base catches up it is no longer repeated.
+/// - Every other change, and refreshing a repeated one, is a candidate,
+///   taken by [`Budget::priority`] while it fits the bytes the first two
+///   left; the rest is deferred (the client keeps its value).
+///
+/// With acks `L` ticks behind, a change is repeated ~`L` times, so the
+/// budget refreshes ~budget / (L + 1) entities a tick.
+fn plan_changes(
     current: &[SentEntity],
     base: Option<&SentView>,
+    last: Option<&SentView>,
     origin: [i32; 3],
-    mut emit: impl FnMut(Change),
-) -> bool {
-    let quant = |e: &SentEntity, from: [i32; 3]| {
-        let [Some(dx), Some(dy), Some(dz)] = [
-            e.q[0].checked_sub(from[0]),
-            e.q[1].checked_sub(from[1]),
-            e.q[2].checked_sub(from[2]),
-        ] else {
-            return None;
-        };
-        Some(QuantEntity {
-            entity_index: e.index(),
-            entity_generation: e.generation(),
-            offset: [dx, dy, dz],
-        })
+    budget: &Budget,
+    scratch: &mut PlanScratch,
+    view: &mut Vec<SentEntity>,
+) -> PlanStats {
+    let PlanScratch {
+        changes,
+        candidates,
+        carried,
+    } = scratch;
+    changes.clear();
+    candidates.clear();
+    carried.clear();
+    carried.resize(current.len(), None);
+    view.clear();
+    let base_tick = base.map(|b| b.tick);
+    let base_es = base.map_or(&[][..], |b| b.others.as_slice());
+    let last_es = last.map_or(&[][..], |l| l.others.as_slice());
+    let mut used = 0usize;
+    let push = |changes: &mut Vec<Change>, used: &mut usize, change: Change| {
+        *used = used.saturating_add(change.size());
+        changes.push(change);
     };
-    let removed = |e: &SentEntity| {
-        Change::Removed(EntityRef {
-            entity_index: e.index(),
-            entity_generation: e.generation(),
-        })
+    // Positions are within ±MAX_QUANT, so offsets always fit; a failure
+    // would only leave the client at its previous value.
+    let change_to = |e: &SentEntity, in_base: Option<&SentEntity>| match in_base {
+        Some(b) => quant(e, b.q).map(Change::Moved),
+        None => quant(e, origin).map(Change::Added),
     };
-    let base = base.map_or(&[][..], |b| b.others.as_slice());
-    let (mut cur, mut old) = (current.iter().peekable(), base.iter().peekable());
-    let mut exact = true;
-    loop {
-        let change = match (cur.peek(), old.peek()) {
-            (Some(c), Some(b)) if c.key == b.key => {
-                let (c, b) = (*c, *b);
-                cur.next();
-                old.next();
-                if c.q == b.q {
+    let mut old = base_es.iter().peekable();
+    let mut prev = last_es.iter().peekable();
+    for (i, e) in current.iter().enumerate() {
+        while let Some(b) = old.next_if(|b| b.key < e.key) {
+            push(changes, &mut used, removed(b));
+        }
+        while prev.next_if(|p| p.key < e.key).is_some() {}
+        let in_base = old.next_if(|b| b.key == e.key);
+        let in_last = prev
+            .next_if(|p| p.key == e.key)
+            .filter(|p| base_tick.is_none_or(|t| p.sent_tick > t));
+        let repeat = match in_last {
+            Some(p) if in_base.is_none_or(|b| b.q != p.q) => {
+                let Some(change) = change_to(p, in_base) else {
+                    continue;
+                };
+                if let Some(slot) = carried.get_mut(i) {
+                    *slot = Some(*p);
+                }
+                if p.q == e.q {
+                    push(changes, &mut used, change); // the repeat is the current value
                     continue;
                 }
-                quant(c, b.q).map(Change::Moved)
+                // Counted now, pushed unless refreshed (below).
+                used = used.saturating_add(change.size());
+                Some((change, *p))
             }
-            (Some(c), Some(b)) if c.key > b.key => {
-                let b = *b;
-                old.next();
-                Some(removed(b))
-            }
-            (Some(c), _) => {
-                let c = *c;
-                cur.next();
-                quant(c, origin).map(Change::Added)
-            }
-            (None, Some(b)) => {
-                let b = *b;
-                old.next();
-                Some(removed(b))
-            }
-            (None, None) => break,
+            _ => None,
         };
-        match change {
-            Some(change) => emit(change),
-            None => exact = false,
+        if repeat.is_none() && in_base.is_some_and(|b| b.q == e.q) {
+            continue;
+        }
+        let Some(change) = change_to(e, in_base) else {
+            continue;
+        };
+        let (size, sent_tick) = match repeat {
+            Some((r, p)) => (change.size().saturating_sub(r.size()), Some(p.sent_tick)),
+            None => (change.size(), in_base.map(|b| b.sent_tick)),
+        };
+        let age = sent_tick.map_or(budget.stale_ticks, |t| budget.tick.saturating_sub(t));
+        candidates.push(Candidate {
+            cur: i,
+            change,
+            size,
+            score: budget.priority(age, e.q, origin),
+            age,
+            repeat,
+        });
+    }
+    for b in old {
+        push(changes, &mut used, removed(b));
+    }
+
+    // Everything fits: all go (= plain v7). Otherwise strictly by priority
+    // until the first that does not fit; the rest waits. A refresh of a
+    // repeat costs little, but in this order it only goes when it matters
+    // more than older changes: otherwise the same entities would be
+    // refreshed (and so repeated) forever and the others starve.
+    let mut room = budget.bytes.saturating_sub(used);
+    let wanted: usize = candidates.iter().map(|c| c.size).sum();
+    let mut limit = candidates.len();
+    if wanted > room {
+        // At most `room / MIN` sized ones fit, plus every free one.
+        let free = candidates.iter().filter(|c| c.size == 0).count();
+        limit = (room / Change::MIN_ENTITY_SIZE)
+            .saturating_add(free)
+            .saturating_add(1)
+            .min(candidates.len());
+        let by_score = |a: &Candidate, b: &Candidate| b.score.total_cmp(&a.score);
+        if limit > 0 && limit < candidates.len() {
+            candidates.select_nth_unstable_by(limit - 1, by_score);
+        }
+        if let Some(best) = candidates.get_mut(..limit) {
+            best.sort_unstable_by(by_score);
         }
     }
-    exact
+    let mut stats = PlanStats::default();
+    let mut open = true;
+    for (n, c) in candidates.iter().enumerate() {
+        open = open && n < limit && c.size <= room;
+        if open {
+            room -= c.size;
+            changes.push(c.change);
+            if let (Some(slot), Some(e)) = (carried.get_mut(c.cur), current.get(c.cur)) {
+                *slot = Some(SentEntity {
+                    sent_tick: budget.tick,
+                    ..*e
+                });
+            }
+        } else {
+            if let Some((r, _)) = c.repeat {
+                changes.push(r);
+            }
+            stats.deferred = stats.deferred.saturating_add(1);
+            stats.max_deferred_age = stats.max_deferred_age.max(c.age);
+        }
+    }
+
+    // The client's view after this snapshot.
+    let mut old = base_es.iter().peekable();
+    for (e, carried) in current.iter().zip(carried.iter()) {
+        while old.next_if(|b| b.key < e.key).is_some() {}
+        let in_base = old.next_if(|b| b.key == e.key);
+        if let Some(entry) = carried {
+            view.push(*entry);
+        } else if let Some(b) = in_base {
+            view.push(*b);
+        }
+    }
+    stats
+}
+
+fn removed(e: &SentEntity) -> Change {
+    Change::Removed(EntityRef {
+        entity_index: e.index(),
+        entity_generation: e.generation(),
+    })
+}
+
+/// `e` relative to `from`, `None` if an offset does not fit `i32`.
+fn quant(e: &SentEntity, from: [i32; 3]) -> Option<QuantEntity> {
+    let [Some(dx), Some(dy), Some(dz)] = [
+        e.q[0].checked_sub(from[0]),
+        e.q[1].checked_sub(from[1]),
+        e.q[2].checked_sub(from[2]),
+    ] else {
+        return None;
+    };
+    Some(QuantEntity {
+        entity_index: e.index(),
+        entity_generation: e.generation(),
+        offset: [dx, dy, dz],
+    })
 }
 
 /// Splits one session's snapshot into datagram-sized parts (at least one,
 /// so an empty view still advances the client's clock). The own entity
-/// travels exactly in part 0; the others go as changes against `base` (a
-/// delta) or, without one, all relative to `origin` (full), packed by their
-/// real encoded size. Returns the frames and whether they carry exactly
-/// `current` (otherwise it must not become a delta base).
+/// travels exactly in part 0; `changes` (from [`plan_changes`]) go relative
+/// to `base_tick`, or as a full snapshot without one, packed by their real
+/// encoded size. Returns the frames and whether they carry every change
+/// (otherwise the planned view must not become a delta base).
 fn encode_snapshot(
     header: &SnapshotHeader,
-    current: &[SentEntity],
-    base: Option<&SentView>,
+    changes: &[Change],
+    base_tick: Option<u64>,
 ) -> (Vec<Vec<u8>>, bool) {
     // Pack greedily by encoded size.
     let budget = Snapshot::MAX_PAYLOAD.saturating_sub(Snapshot::MAX_HEADER);
     let mut parts: Vec<Part> = vec![Part::default()];
     let mut used = 0usize;
-    let mut exact = diff_views(current, base, header.origin, |change| {
+    let mut exact = true;
+    for change in changes.iter().copied() {
         let size = change.size();
         let full = parts
             .last()
@@ -802,7 +1038,7 @@ fn encode_snapshot(
             part.push(change);
             used = used.saturating_add(size);
         }
-    });
+    }
     // The first part may be empty only when there are no changes at all.
     if parts.len() > 1 && parts.first().is_some_and(Part::is_empty) {
         parts.remove(0);
@@ -829,7 +1065,7 @@ fn encode_snapshot(
             server_tick: header.tick,
             part,
             part_count,
-            base_tick: base.map(|b| b.tick),
+            base_tick,
             last_processed_input: header.last_processed_input,
             origin: header.origin,
             own: if part == 0 { header.own } else { None },
@@ -988,10 +1224,46 @@ mod tests {
             .map(|s| SentEntity {
                 key: SentEntity::key_of(s.entity_index, s.entity_generation),
                 q: quantize_point(s.position).unwrap(),
+                sent_tick: 0,
             })
             .collect();
         v.sort_unstable_by_key(|e| e.key);
         v
+    }
+
+    fn unlimited(tick: u64) -> Budget {
+        Budget {
+            tick,
+            bytes: usize::MAX,
+            stale_ticks: 30,
+            radius_q: 150.0 * QUANT_PER_M,
+            near_q: NEAR_M * QUANT_PER_M,
+        }
+    }
+
+    /// Plans every change (no budget, nothing sent after the base) and
+    /// encodes it, as v7 did before the byte budget.
+    fn encode_all(
+        header: &SnapshotHeader,
+        current: &[SentEntity],
+        base: Option<&SentView>,
+    ) -> (Vec<Vec<u8>>, bool) {
+        let mut scratch = PlanScratch::default();
+        let mut view = Vec::new();
+        let stats = plan_changes(
+            current,
+            base,
+            None,
+            header.origin,
+            &unlimited(header.tick),
+            &mut scratch,
+            &mut view,
+        );
+        assert_eq!(stats, PlanStats::default());
+        let kept: Vec<_> = view.iter().map(|e| (e.key, e.q)).collect();
+        let want: Vec<_> = current.iter().map(|e| (e.key, e.q)).collect();
+        assert_eq!(kept, want, "without a budget the view is the current one");
+        encode_snapshot(header, &scratch.changes, base.map(|b| b.tick))
     }
 
     fn header(tick: u64, own: &EntityState) -> SnapshotHeader {
@@ -1037,7 +1309,7 @@ mod tests {
             let all = world(n + 1, spread, 9);
             let (own, others) = all.split_first().unwrap();
             let current = view(others);
-            let (frames, exact) = encode_snapshot(&header(42, own), &current, None);
+            let (frames, exact) = encode_all(&header(42, own), &current, None);
             assert!(exact);
             let mut seen = Vec::new();
             for snap in decode_parts(&frames) {
@@ -1087,7 +1359,7 @@ mod tests {
             })
             .collect();
         for current in [view(&replaced), view(&moved)] {
-            let (frames, exact) = encode_snapshot(&header(42, own), &current, Some(&base));
+            let (frames, exact) = encode_all(&header(42, own), &current, Some(&base));
             assert!(exact);
             let parts = decode_parts(&frames);
             assert!(parts.iter().all(|p| p.base_tick == Some(10)));
@@ -1103,7 +1375,7 @@ mod tests {
         let (own, others) = all.split_first().unwrap();
         let base_view = view(others);
         let mut client = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
-        let (frames, _) = encode_snapshot(&header(41, own), &base_view, None);
+        let (frames, _) = encode_all(&header(41, own), &base_view, None);
         for snap in decode_parts(&frames) {
             client.insert(&snap);
         }
@@ -1135,7 +1407,7 @@ mod tests {
             tick: 41,
             others: base_view.clone(),
         };
-        let (frames, exact) = encode_snapshot(&header(42, own), &current, Some(&base));
+        let (frames, exact) = encode_all(&header(42, own), &current, Some(&base));
         assert!(exact);
         let parts = decode_parts(&frames);
         let moved: usize = parts.iter().map(|p| p.moved.len()).sum();
@@ -1155,6 +1427,240 @@ mod tests {
         want.insert((own.entity_index, own.entity_generation), own.position);
         assert_eq!(got, want);
         assert_eq!(client.ack().map(|a| a.last_tick), Some(42));
+    }
+
+    /// Entity `i` at `x` metres east of the origin, generation 1.
+    fn at(i: u32, x: f32, sent_tick: u64) -> SentEntity {
+        SentEntity {
+            key: SentEntity::key_of(i, 1),
+            q: quantize_point([x, 0.0, 0.0]).unwrap(),
+            sent_tick,
+        }
+    }
+
+    fn budget(tick: u64, bytes: usize) -> Budget {
+        Budget {
+            bytes,
+            ..unlimited(tick)
+        }
+    }
+
+    fn keys(changes: &[Change]) -> Vec<(char, u32)> {
+        changes
+            .iter()
+            .map(|c| match c {
+                Change::Added(e) => ('a', e.entity_index),
+                Change::Moved(e) => ('m', e.entity_index),
+                Change::Removed(r) => ('r', r.entity_index),
+            })
+            .collect()
+    }
+
+    /// Over the budget the nearest changes go first, but a change outdated
+    /// for `stale_ticks` beats them all; the bytes stay within the budget.
+    #[test]
+    fn budget_takes_nearest_and_outdated_first() {
+        // 40 entities at 1..=40 × 3 m, all moved by 1 m since tick 95;
+        // entity 40 (farthest) was last sent at tick 50 (outdated).
+        let base = SentView {
+            tick: 99,
+            others: (1..=40)
+                .map(|i| at(i, i as f32 * 3.0, if i == 40 { 50 } else { 95 }))
+                .collect(),
+        };
+        let current: Vec<_> = (1..=40).map(|i| at(i, i as f32 * 3.0 + 1.0, 100)).collect();
+        let mut scratch = PlanScratch::default();
+        let mut view = Vec::new();
+        let b = budget(100, 30);
+        let stats = plan_changes(
+            &current,
+            Some(&base),
+            Some(&base),
+            [0; 3],
+            &b,
+            &mut scratch,
+            &mut view,
+        );
+        let chosen = keys(&scratch.changes);
+        assert_eq!(
+            chosen.first(),
+            Some(&('m', 40)),
+            "outdated first: {chosen:?}"
+        );
+        // Then the nearest (all within NEAR_M weigh the same: 1, 2, 3).
+        let mut rest: Vec<u32> = chosen.iter().skip(1).map(|c| c.1).collect();
+        rest.sort_unstable();
+        assert_eq!(rest, (1..=rest.len() as u32).collect::<Vec<_>>());
+        let bytes: usize = scratch.changes.iter().map(Change::size).sum();
+        assert!(bytes <= 30, "{bytes}");
+        assert_eq!(stats.deferred, 40 - chosen.len() as u64);
+        assert_eq!(stats.max_deferred_age, 5);
+    }
+
+    /// Removals and changes sent after the base go even with no budget, and
+    /// deferred changes leave the client's base value in the view.
+    #[test]
+    fn removals_and_resends_ignore_the_budget() {
+        let base = SentView {
+            tick: 10,
+            others: vec![at(1, 1.0, 5), at(2, 2.0, 5), at(3, 3.0, 5), at(4, 4.0, 5)],
+        };
+        // Tick 11 (built on base 10) already sent 2's move and 6's arrival.
+        let last = SentView {
+            tick: 11,
+            others: vec![
+                at(1, 1.0, 5),
+                at(2, 2.5, 11),
+                at(3, 3.0, 5),
+                at(4, 4.0, 5),
+                at(6, 6.0, 11),
+            ],
+        };
+        // Now: 1 gone, 2 moved on, 3 moved (deferred), 4 unchanged, 5 new
+        // (deferred), 6 still there.
+        let current = vec![
+            at(2, 2.75, 12),
+            at(3, 3.5, 12),
+            at(4, 4.0, 12),
+            at(5, 5.0, 12),
+            at(6, 6.0, 12),
+        ];
+        let mut scratch = PlanScratch::default();
+        let mut view = Vec::new();
+        let stats = plan_changes(
+            &current,
+            Some(&base),
+            Some(&last),
+            [0; 3],
+            &budget(12, 0),
+            &mut scratch,
+            &mut view,
+        );
+        let mut sent = keys(&scratch.changes);
+        sent.sort_unstable();
+        assert_eq!(sent, vec![('a', 6), ('m', 2), ('r', 1)]);
+        // 2 is repeated at the value the client may show (not refreshed).
+        let two = scratch.changes.iter().find_map(|c| match c {
+            Change::Moved(e) if e.entity_index == 2 => Some(e.offset),
+            _ => None,
+        });
+        assert_eq!(two, Some([64, 0, 0]), "2.5 m - 2.0 m");
+        assert_eq!(stats.deferred, 3, "refresh of 2, move of 3, arrival of 5");
+        assert_eq!(
+            view,
+            vec![at(2, 2.5, 11), at(3, 3.0, 5), at(4, 4.0, 5), at(6, 6.0, 11)]
+        );
+        // With room, 2 is refreshed instead of repeated.
+        plan_changes(
+            &current,
+            Some(&base),
+            Some(&last),
+            [0; 3],
+            &budget(12, 1000),
+            &mut scratch,
+            &mut view,
+        );
+        assert_eq!(scratch.changes.len(), 5);
+        assert_eq!(view.first(), Some(&at(2, 2.75, 12)));
+        // Without any base everything sent before goes again.
+        plan_changes(
+            &current,
+            None,
+            Some(&last),
+            [0; 3],
+            &budget(12, 0),
+            &mut scratch,
+            &mut view,
+        );
+        let mut sent = keys(&scratch.changes);
+        sent.sort_unstable();
+        assert_eq!(sent, vec![('a', 2), ('a', 3), ('a', 4), ('a', 6)]);
+    }
+
+    /// With every tick acked at once, a budget for ~10 of 200 moving
+    /// entities still refreshes each of them within a bounded time.
+    #[test]
+    fn every_entity_is_refreshed_within_a_bound() {
+        let n = 200u32;
+        let mut view: Vec<SentEntity> = (0..n).map(|i| at(i, (i % 150) as f32, 0)).collect();
+        let mut scratch = PlanScratch::default();
+        let mut next = Vec::new();
+        let mut worst = 0u64;
+        for tick in 1..400u64 {
+            let current: Vec<_> = (0..n)
+                .map(|i| at(i, (i % 150) as f32 + tick as f32 * 0.1, tick))
+                .collect();
+            let base = SentView {
+                tick: tick - 1,
+                others: view.clone(),
+            };
+            plan_changes(
+                &current,
+                Some(&base),
+                Some(&base),
+                [0; 3],
+                &budget(tick, 60),
+                &mut scratch,
+                &mut next,
+            );
+            std::mem::swap(&mut view, &mut next);
+            if tick > 100 {
+                for e in &view {
+                    worst = worst.max(tick - e.sent_tick);
+                }
+            }
+        }
+        // stale_ticks (30) plus one round over the entities at ~10 a tick.
+        assert!(worst <= 30 + 25, "worst age {worst}");
+    }
+
+    /// Acks 4 ticks behind: changes are repeated until acked, yet nothing
+    /// starves (the repeats do not refresh themselves forever).
+    #[test]
+    fn late_acks_do_not_starve_entities() {
+        const LAG: usize = 4;
+        let n = 200u32;
+        let mut views: Vec<Vec<SentEntity>> =
+            vec![(0..n).map(|i| at(i, (i % 150) as f32, 0)).collect()];
+        let mut scratch = PlanScratch::default();
+        let mut worst = 0u64;
+        let mut refreshed = 0usize;
+        for tick in 1..600u64 {
+            let current: Vec<_> = (0..n)
+                .map(|i| at(i, (i % 150) as f32 + tick as f32 * 0.1, tick))
+                .collect();
+            let t = views.len() - 1;
+            let base = SentView {
+                tick: t.saturating_sub(LAG) as u64,
+                others: views[t.saturating_sub(LAG)].clone(),
+            };
+            let last = SentView {
+                tick: t as u64,
+                others: views[t].clone(),
+            };
+            let mut next = Vec::new();
+            plan_changes(
+                &current,
+                Some(&base),
+                Some(&last),
+                [0; 3],
+                &budget(tick, 60),
+                &mut scratch,
+                &mut next,
+            );
+            let bytes: usize = scratch.changes.iter().map(Change::size).sum();
+            assert!(bytes <= 60 + 20, "repeats stay near the budget: {bytes}");
+            refreshed += next.iter().filter(|e| e.sent_tick == tick).count();
+            if tick > 300 {
+                for e in &next {
+                    worst = worst.max(tick - e.sent_tick);
+                }
+            }
+            views.push(next);
+        }
+        assert!(refreshed > 500, "{refreshed}");
+        // ~10 a tick shared by LAG + 1 sends: a round of 200 in ~100 ticks.
+        assert!(worst <= 30 + 120, "worst age {worst}");
     }
 
     /// The grid must give the same view as the full scan: same entities,

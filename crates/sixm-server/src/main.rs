@@ -105,6 +105,10 @@ fn metrics_line(m: &MetricsSnapshot) -> String {
     if let Some((mean, max)) = m.ack_lag {
         line.push_str(&format!(" ack_lag_mean={mean:.2} ack_lag_max={max}"));
     }
+    line.push_str(&format!(
+        " deferred_changes={} max_deferred_age={}",
+        m.deferred_changes, m.max_deferred_age
+    ));
     if let Some(r) = m.traffic {
         line.push_str(&format!(
             " clients={} down_wire_bps_mean={} down_wire_bps_p95={} down_wire_bps_max={} up_wire_bps_mean={} up_wire_bps_max={} down_payload_bps_mean={} rtt_ms_p95={:.2} loss_pct={:.3}",

@@ -62,9 +62,18 @@ pub struct SessionLimits {
     /// than the newest ack are dropped, so normally only ~RTT ticks stay. 🧪
     pub delta_history: usize,
     /// Upper bound of entities over all kept delta bases of one session
-    /// (memory: ~24 B each, so 4096 ≈ 100 kB). Large views keep fewer ticks;
+    /// (memory: 32 B each, so 4096 ≈ 130 kB). Large views keep fewer ticks;
     /// a client that never acks cannot make the server hold more. 🧪
     pub delta_history_entities: usize,
+    /// Snapshot payload per client and second for prioritized entity
+    /// changes (byte budget, ROADMAP Úloha 4, krok 4). Changes the client
+    /// must get again (sent after its base) and removals come first and may
+    /// exceed it. 🧪
+    pub snapshot_budget_bps: u32,
+    /// A change older than this goes before all fresher ones, whatever the
+    /// distance (bound on how long an entity in the AOI stays outdated, as
+    /// far as the budget allows). 🧪
+    pub max_stale: Duration,
 }
 
 impl Default for SessionLimits {
@@ -86,6 +95,8 @@ impl Default for SessionLimits {
             max_input_seq_gap: 256,
             delta_history: 32,
             delta_history_entities: 4096,
+            snapshot_budget_bps: 12_000,
+            max_stale: Duration::from_secs(1),
         }
     }
 }
@@ -252,12 +263,14 @@ impl InputBatch {
     }
 }
 
-/// One other entity as sent in a snapshot: `(index << 32) | generation`
-/// and the absolute quantized position.
+/// One other entity as the client holds it after a snapshot:
+/// `(index << 32) | generation`, the absolute quantized position and the
+/// tick that position was sent in (priority: how long it may be outdated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SentEntity {
     pub key: u64,
     pub q: [i32; 3],
+    pub sent_tick: u64,
 }
 
 impl SentEntity {
@@ -455,6 +468,12 @@ impl Session {
         self.sent_views.iter().find(|v| v.tick == acked)
     }
 
+    /// The newest kept view (what the last snapshot left the client with,
+    /// if it arrived).
+    pub fn last_view(&self) -> Option<&SentView> {
+        self.sent_views.back()
+    }
+
     /// Remembers what was sent for `view.tick`, dropping the oldest views
     /// beyond `delta_history` ticks or `delta_history_entities` entities.
     /// Returns a recycled buffer (a dropped view's) for the next tick.
@@ -599,6 +618,7 @@ mod tests {
             others: vec![SentEntity {
                 key: SentEntity::key_of(1, 2),
                 q: [0; 3],
+                sent_tick: tick,
             }],
         }
     }
@@ -652,7 +672,13 @@ mod tests {
         let mut s = Session::new(SessionId(1), &limits, now);
         let big = |tick: u64, n: u64| SentView {
             tick,
-            others: (0..n).map(|k| SentEntity { key: k, q: [0; 3] }).collect(),
+            others: (0..n)
+                .map(|k| SentEntity {
+                    key: k,
+                    q: [0; 3],
+                    sent_tick: tick,
+                })
+                .collect(),
         };
         for tick in 0..100 {
             s.record_sent(big(tick, 300));

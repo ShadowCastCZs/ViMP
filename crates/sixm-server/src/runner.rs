@@ -37,6 +37,11 @@ pub struct MetricsSnapshot {
     pub datagram_drops: u64,
     /// Snapshot ack lag in ticks over acking sessions: (mean, max).
     pub ack_lag: Option<(f64, u64)>,
+    /// Entity changes deferred by the byte budget since start.
+    pub deferred_changes: u64,
+    /// Longest a deferred change had been outdated on its client during the
+    /// last interval, in ticks.
+    pub max_deferred_age: u64,
 }
 
 pub(crate) type SharedMetrics = Arc<Mutex<MetricsSnapshot>>;
@@ -204,6 +209,8 @@ fn tick_loop<T: ServerTransport>(
                 m.rejections = server.rejections();
                 m.ack_lag = server.ack_lag_summary();
                 m.datagram_drops = server.datagram_drops();
+                m.deferred_changes = server.deferred_changes();
+                m.max_deferred_age = server.take_max_deferred_age();
             });
             last_summary = now;
         }

@@ -12,6 +12,7 @@ dev-insecure = []
 
 [dependencies]
 sixm-proto.workspace = true
+sixm-movement.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 quinn.workspace = true

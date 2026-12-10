@@ -1,27 +1,31 @@
 //! Central validation layer (SECURITY.md §5). The **only** path from client
 //! bytes to a [`Command`]. Order of checks, cheapest first:
 //!
-//! 1. session rate limit (before any parsing),
+//! 1. rate limit **by the type byte** (before any parsing): per-tick
+//!    datagrams (`SnapshotAck`, `PlayerInput`) have their own budgets,
+//!    everything else (unknown bytes included) shares the session budget, so
+//!    normal per-tick traffic never starves the rest,
 //! 2. frame header: size, known type, channel, direction (`sixm-proto`),
 //! 3. message type allowed in the current session state,
 //! 4. protocol version (read before the full decode, so an older client is
 //!    rejected gracefully),
 //! 5. payload decode with bounded types and field range checks,
 //! 6. authentication and other consistency checks with server state
-//!    (e.g. an ack only for ticks this session was sent; acks also have
-//!    their own rate limit).
+//!    (an ack only for ticks this session was sent; inputs only in sequence
+//!    order and without huge jumps).
 //!
 //! Every failure is a [`Rejection`]; nothing is applied (fail closed).
 
 use std::time::Instant;
 
+use sixm_movement::MoveInput;
 use sixm_proto::{
-    Channel, Direction, Hello, MessageType, PROTOCOL_VERSION, ProtoError, SnapshotAck,
+    Channel, Direction, Hello, MessageType, PROTOCOL_VERSION, PlayerInput, ProtoError, SnapshotAck,
     decode_frame, peek_hello_version,
 };
 
 use crate::auth::AuthPolicy;
-use crate::session::{Command, DisconnectReason, Session, SessionState};
+use crate::session::{Command, DisconnectReason, InputBatch, Session, SessionState};
 
 /// Why a client message was rejected. Carries no payload bytes or secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +44,13 @@ pub enum Rejection {
     AckRateLimited,
     /// `SnapshotAck` for a tick this session has not been sent.
     AckForUnsentTick,
+    /// Over the separate `PlayerInput` budget.
+    InputRateLimited,
+    /// `PlayerInput` with only inputs the server already has (normal with
+    /// redundancy and reordering; dropped, not punished).
+    InputStale,
+    /// `PlayerInput` sequence jumped further than any lost datagrams explain.
+    InputSeqJump,
     InboxFull,
     SessionClosing,
 }
@@ -68,8 +79,20 @@ pub fn validate(
     if session.pending_disconnect.is_some() {
         return Err(Rejection::SessionClosing);
     }
-    if !session.limiter.try_take(now) {
-        return Err(Rejection::RateLimited);
+    // Budget chosen from the type byte alone, before any parsing; unknown
+    // or wrong-channel bytes fall under the shared session budget.
+    let claimed = bytes.first().copied().and_then(MessageType::from_u8);
+    let (limiter, over_budget) = match (channel, claimed) {
+        (Channel::Datagram, Some(MessageType::SnapshotAck)) => {
+            (&mut session.ack_limiter, Rejection::AckRateLimited)
+        }
+        (Channel::Datagram, Some(MessageType::PlayerInput)) => {
+            (&mut session.input_limiter, Rejection::InputRateLimited)
+        }
+        _ => (&mut session.limiter, Rejection::RateLimited),
+    };
+    if !limiter.try_take(now) {
+        return Err(over_budget);
     }
     let frame =
         decode_frame(bytes, channel, Direction::ClientToServer).map_err(Rejection::Proto)?;
@@ -78,6 +101,8 @@ pub fn validate(
         (SessionState::Joining | SessionState::Active, MessageType::Hello) => false,
         (SessionState::Active, MessageType::SnapshotAck) => true,
         (SessionState::AwaitingHello | SessionState::Joining, MessageType::SnapshotAck) => false,
+        (SessionState::Active, MessageType::PlayerInput) => true,
+        (SessionState::AwaitingHello | SessionState::Joining, MessageType::PlayerInput) => false,
         // Server→client types never pass `decode_frame` from a client.
         (_, MessageType::Welcome | MessageType::Disconnect | MessageType::Snapshot) => false,
     };
@@ -101,15 +126,16 @@ pub fn validate(
             Ok(Command::Join)
         }
         MessageType::SnapshotAck => {
-            if !session.ack_limiter.try_take(now) {
-                return Err(Rejection::AckRateLimited);
-            }
             let ack = frame.decode::<SnapshotAck>().map_err(Rejection::Proto)?;
             // A client can only acknowledge what this session was sent.
             match session.last_sent_tick {
                 Some(sent) if ack.last_tick <= sent => Ok(Command::Ack(ack)),
                 _ => Err(Rejection::AckForUnsentTick),
             }
+        }
+        MessageType::PlayerInput => {
+            let input = frame.decode::<PlayerInput>().map_err(Rejection::Proto)?;
+            validate_input(session, &input)
         }
         MessageType::Welcome | MessageType::Disconnect | MessageType::Snapshot => {
             Err(Rejection::NotAllowedInState {
@@ -118,6 +144,38 @@ pub fn validate(
             })
         }
     }
+}
+
+/// Sequence checks for a decoded (range-checked) `PlayerInput`.
+fn validate_input(session: &mut Session, input: &PlayerInput) -> Result<Command, Rejection> {
+    let newest = input.newest_seq;
+    // Sequence numbers start at 0 in every session.
+    let next = match session.last_input_seq {
+        Some(last) => last.checked_add(1).ok_or(Rejection::InputStale)?,
+        None => 0,
+    };
+    let Some(ahead) = newest.checked_sub(next) else {
+        return Err(Rejection::InputStale);
+    };
+    if ahead >= session.max_input_seq_gap() {
+        return Err(Rejection::InputSeqJump);
+    }
+    let cmds = input.inputs.as_slice();
+    let fresh = usize::try_from(ahead)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+        .min(cmds.len());
+    let mut inputs = [MoveInput::idle(); PlayerInput::MAX_INPUTS];
+    for (slot, cmd) in inputs.iter_mut().zip(cmds) {
+        *slot = MoveInput::from_wire(*cmd)
+            .ok_or(Rejection::Proto(ProtoError::InvalidField("input")))?;
+    }
+    session.last_input_seq = Some(newest);
+    Ok(Command::Input(InputBatch {
+        newest_seq: newest,
+        fresh,
+        inputs,
+    }))
 }
 
 #[cfg(test)]

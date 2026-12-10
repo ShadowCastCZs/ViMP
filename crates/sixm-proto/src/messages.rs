@@ -16,6 +16,7 @@ pub enum MessageType {
     Disconnect = 3,
     Snapshot = 4,
     SnapshotAck = 5,
+    PlayerInput = 6,
 }
 
 impl MessageType {
@@ -26,6 +27,7 @@ impl MessageType {
         Self::Disconnect,
         Self::Snapshot,
         Self::SnapshotAck,
+        Self::PlayerInput,
     ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
@@ -35,6 +37,7 @@ impl MessageType {
             3 => Some(Self::Disconnect),
             4 => Some(Self::Snapshot),
             5 => Some(Self::SnapshotAck),
+            6 => Some(Self::PlayerInput),
             _ => None,
         }
     }
@@ -42,13 +45,13 @@ impl MessageType {
     pub const fn channel(self) -> Channel {
         match self {
             Self::Hello | Self::Welcome | Self::Disconnect => Channel::Stream,
-            Self::Snapshot | Self::SnapshotAck => Channel::Datagram,
+            Self::Snapshot | Self::SnapshotAck | Self::PlayerInput => Channel::Datagram,
         }
     }
 
     pub const fn direction(self) -> Direction {
         match self {
-            Self::Hello | Self::SnapshotAck => Direction::ClientToServer,
+            Self::Hello | Self::SnapshotAck | Self::PlayerInput => Direction::ClientToServer,
             Self::Welcome | Self::Disconnect | Self::Snapshot => Direction::ServerToClient,
         }
     }
@@ -61,6 +64,7 @@ impl MessageType {
             Self::Disconnect => Disconnect::MAX_PAYLOAD,
             Self::Snapshot => Snapshot::MAX_PAYLOAD,
             Self::SnapshotAck => SnapshotAck::MAX_PAYLOAD,
+            Self::PlayerInput => PlayerInput::MAX_PAYLOAD,
         }
     }
 }
@@ -215,6 +219,10 @@ pub struct Snapshot {
     pub server_tick: u64,
     pub part: u8,
     pub part_count: u8,
+    /// Newest [`PlayerInput`] sequence number the server has applied for the
+    /// receiving session (in every part, since any part may be lost); the
+    /// client reconciles its prediction from here. `None` before the first.
+    pub last_processed_input: Option<u32>,
     pub entities: BoundedVec<EntityState, { Snapshot::MAX_ENTITIES }>,
 }
 
@@ -223,8 +231,10 @@ impl Snapshot {
     pub const MAX_ENTITIES: usize = 48;
     /// Datagrams per tick, so at most 768 entities per snapshot. 🧪
     pub const MAX_PARTS: u8 = 16;
-    /// u64 (10) + u8 (1) + u8 (1) + length varint (1) + entities.
-    pub const MAX_PAYLOAD: usize = 10 + 1 + 1 + 1 + Self::MAX_ENTITIES * EntityState::MAX_ENCODED;
+    /// u64 (10) + u8 (1) + u8 (1) + Option<u32> (1 + 5) + length varint (1)
+    /// + entities.
+    pub const MAX_PAYLOAD: usize =
+        10 + 1 + 1 + 6 + 1 + Self::MAX_ENTITIES * EntityState::MAX_ENCODED;
 }
 
 impl Message for Snapshot {
@@ -283,5 +293,82 @@ impl Message for SnapshotAck {
     /// tick is checked in the server's validation layer.
     fn validate(&self) -> Result<(), ProtoError> {
         Ok(())
+    }
+}
+
+/// One tick of player intent on the wire. Only intent: the server decides
+/// speed and position (SECURITY.md §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct InputCmd {
+    /// Stick right/left, `-127..=127` (`-128` is invalid).
+    pub x: i8,
+    /// Stick forward/back, `-127..=127`.
+    pub y: i8,
+    /// Only [`InputCmd::KNOWN_FLAGS`] may be set.
+    pub flags: u8,
+}
+
+impl InputCmd {
+    pub const FLAG_SPRINT: u8 = 0b0000_0001;
+    pub const KNOWN_FLAGS: u8 = Self::FLAG_SPRINT;
+    /// i8 (1) + i8 (1) + u8 (1); postcard writes 8-bit values as raw bytes.
+    pub const MAX_ENCODED: usize = 3;
+
+    fn validate(&self) -> Result<(), ProtoError> {
+        if self.x == i8::MIN || self.y == i8::MIN {
+            return Err(ProtoError::InvalidField("axis"));
+        }
+        if self.flags & !Self::KNOWN_FLAGS != 0 {
+            return Err(ProtoError::InvalidField("flags"));
+        }
+        Ok(())
+    }
+}
+
+/// Client → server, unreliable datagram, one per client tick.
+///
+/// `inputs[i]` is the input with sequence number `newest_seq - i` (newest
+/// first). Repeating the last few inputs in every datagram survives the loss
+/// of single datagrams without a reliable channel. Sequence numbers start at
+/// 0 per session and grow by one per client tick; the server applies each at
+/// most once, in order, one per server tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerInput {
+    pub newest_seq: u32,
+    pub inputs: BoundedVec<InputCmd, { PlayerInput::MAX_INPUTS }>,
+}
+
+impl PlayerInput {
+    /// Inputs per datagram (newest plus up to 3 repeated). 🧪
+    pub const MAX_INPUTS: usize = 4;
+    /// u32 varint (5) + length varint (1) + inputs.
+    pub const MAX_PAYLOAD: usize = 5 + 1 + Self::MAX_INPUTS * InputCmd::MAX_ENCODED;
+
+    /// (sequence number, input), newest first.
+    pub fn sequenced(&self) -> impl Iterator<Item = (u32, InputCmd)> + '_ {
+        (0u32..)
+            .zip(self.inputs.as_slice())
+            .filter_map(|(i, cmd)| Some((self.newest_seq.checked_sub(i)?, *cmd)))
+    }
+}
+
+impl Message for PlayerInput {
+    const TYPE: MessageType = MessageType::PlayerInput;
+
+    fn validate(&self) -> Result<(), ProtoError> {
+        let count = self.inputs.as_slice().len();
+        if count == 0 {
+            return Err(ProtoError::InvalidField("inputs"));
+        }
+        // Every input needs a sequence number >= 0.
+        let older = u32::try_from(count.saturating_sub(1))
+            .map_err(|_| ProtoError::InvalidField("inputs"))?;
+        if self.newest_seq.checked_sub(older).is_none() {
+            return Err(ProtoError::InvalidField("newest_seq"));
+        }
+        self.inputs
+            .as_slice()
+            .iter()
+            .try_for_each(InputCmd::validate)
     }
 }

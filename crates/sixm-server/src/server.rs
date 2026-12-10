@@ -77,6 +77,8 @@ pub struct Server {
     outgoing: Vec<Outbound>,
     snapshot_truncations: u64,
     datagram_drops: u64,
+    /// Inputs dropped because a client sent faster than the tick.
+    input_overflows: u64,
     #[cfg(feature = "dev-insecure")]
     bench: Option<crate::bench_world::BenchWorld>,
 }
@@ -100,6 +102,7 @@ impl Server {
             outgoing: Vec::new(),
             snapshot_truncations: 0,
             datagram_drops: 0,
+            input_overflows: 0,
             #[cfg(feature = "dev-insecure")]
             bench,
         }
@@ -159,7 +162,10 @@ impl Server {
                 let datagram_over_budget = channel == Channel::Datagram
                     && matches!(
                         rejection,
-                        Rejection::RateLimited | Rejection::AckRateLimited
+                        Rejection::RateLimited
+                            | Rejection::AckRateLimited
+                            | Rejection::InputRateLimited
+                            | Rejection::InputStale
                     );
                 if datagram_over_budget {
                     self.datagram_drops = self.datagram_drops.saturating_add(1);
@@ -224,6 +230,13 @@ impl Server {
                 let Some(cmd) = session.inbox.pop() else {
                     break;
                 };
+                if let Command::Input(batch) = &cmd {
+                    let dropped = session.queue_inputs(batch);
+                    self.input_overflows = self
+                        .input_overflows
+                        .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+                    continue;
+                }
                 if let Some(welcome) = apply(&mut self.world, session, cmd, ctx) {
                     push_frame(&mut self.outgoing, session.id, Channel::Stream, &welcome);
                 }
@@ -334,10 +347,12 @@ impl Server {
                 visible.swap(0, pos);
             }
             let states: Vec<EntityState> = visible.into_iter().map(|(_, s)| s).collect();
+            let mut last_input = None;
             if let Some(s) = self.sessions.get_mut(&session) {
                 s.last_sent_tick = Some(self.tick);
+                last_input = s.last_processed_input;
             }
-            for frame in encode_snapshot(self.tick, &states) {
+            for frame in encode_snapshot(self.tick, last_input, &states) {
                 self.outgoing.push(Outbound {
                     session,
                     channel: Channel::Datagram,
@@ -403,6 +418,11 @@ impl Server {
     /// Client datagrams dropped over the rate budget (not violations).
     pub fn datagram_drops(&self) -> u64 {
         self.datagram_drops
+    }
+
+    /// Inputs dropped because a client sent them faster than the tick.
+    pub fn input_overflows(&self) -> u64 {
+        self.input_overflows
     }
 
     /// Ticks whose snapshot did not fit `MAX_PARTS` datagrams (M5 budget).
@@ -475,7 +495,11 @@ fn distance_sq(a: [f32; 3], b: [f32; 3]) -> f64 {
 
 /// Splits one session's snapshot into datagram-sized parts (at least one,
 /// so an empty view still advances the client's clock).
-fn encode_snapshot(tick: u64, states: &[EntityState]) -> Vec<Vec<u8>> {
+fn encode_snapshot(
+    tick: u64,
+    last_processed_input: Option<u32>,
+    states: &[EntityState],
+) -> Vec<Vec<u8>> {
     let chunks: Vec<&[EntityState]> = if states.is_empty() {
         vec![&[]]
     } else {
@@ -493,6 +517,7 @@ fn encode_snapshot(tick: u64, states: &[EntityState]) -> Vec<Vec<u8>> {
             server_tick: tick,
             part,
             part_count,
+            last_processed_input,
             entities,
         };
         let mut buf = vec![0u8; MAX_DATAGRAM_FRAME];
@@ -520,6 +545,8 @@ fn apply(
             session.record_ack(ack);
             None
         }
+        // Queued in the tick loop (it counts overflows).
+        Command::Input(_) => None,
         Command::Join => {
             if session.state != SessionState::Joining {
                 return None;

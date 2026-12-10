@@ -1,6 +1,7 @@
 //! Client sessions: state, bounded input queue, rate limiter.
 
-use sixm_proto::SnapshotAck;
+use sixm_movement::MoveInput;
+use sixm_proto::{PlayerInput, SnapshotAck};
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -41,6 +42,16 @@ pub struct SessionLimits {
     /// at least the tick rate; burst absorbs network jitter.
     pub ack_rate_per_sec: u32,
     pub ack_burst: u32,
+    /// `PlayerInput` datagrams per second (own budget, like acks): one per
+    /// client tick plus jitter.
+    pub input_rate_per_sec: u32,
+    pub input_burst: u32,
+    /// Received inputs waiting for the tick; the oldest is dropped when a
+    /// client sends faster than the server ticks (no speed advantage).
+    pub max_pending_inputs: usize,
+    /// Largest jump of `newest_seq` past the last received input. Loss of a
+    /// few datagrams makes small gaps; a client never skips hundreds.
+    pub max_input_seq_gap: u32,
 }
 
 impl Default for SessionLimits {
@@ -55,6 +66,10 @@ impl Default for SessionLimits {
             max_pending_handshakes: 16,
             ack_rate_per_sec: 40,
             ack_burst: 40,
+            input_rate_per_sec: 40,
+            input_burst: 40,
+            max_pending_inputs: 8,
+            max_input_seq_gap: 256,
         }
     }
 }
@@ -196,6 +211,29 @@ pub enum Command {
     /// Client reports complete snapshots (already checked against the ticks
     /// this session was sent).
     Ack(SnapshotAck),
+    /// Inputs not seen before, already range- and sequence-checked.
+    Input(InputBatch),
+}
+
+/// Fresh inputs from one `PlayerInput`, fixed size (no allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputBatch {
+    /// Sequence number of `inputs[0]`.
+    pub newest_seq: u32,
+    /// How many of `inputs` (newest first) are new to the server.
+    pub fresh: usize,
+    pub inputs: [MoveInput; PlayerInput::MAX_INPUTS],
+}
+
+impl InputBatch {
+    /// New inputs oldest first, with their sequence numbers.
+    pub fn oldest_first(&self) -> impl Iterator<Item = (u32, MoveInput)> + '_ {
+        let fresh = self.inputs.get(..self.fresh).unwrap_or_default();
+        fresh.iter().enumerate().rev().filter_map(|(i, input)| {
+            let back = u32::try_from(i).ok()?;
+            Some((self.newest_seq.checked_sub(back)?, *input))
+        })
+    }
 }
 
 /// Newest acknowledgement accepted from a session.
@@ -221,6 +259,17 @@ pub struct Session {
     /// Newest snapshot tick sent to this session; acks above it are invalid.
     pub last_sent_tick: Option<u64>,
     pub acked: Option<AckState>,
+    /// Separate budget for `PlayerInput`.
+    pub input_limiter: TokenBucket,
+    /// Newest input sequence number received (validation input).
+    pub last_input_seq: Option<u32>,
+    /// Received inputs, oldest first, waiting for the tick. Bounded by
+    /// `max_pending_inputs`.
+    pub pending_inputs: VecDeque<(u32, MoveInput)>,
+    max_pending_inputs: usize,
+    max_input_seq_gap: u32,
+    /// Newest input applied by the tick; sent back in snapshots.
+    pub last_processed_input: Option<u32>,
 }
 
 impl Session {
@@ -237,7 +286,36 @@ impl Session {
             ack_limiter: TokenBucket::new(limits.ack_rate_per_sec, limits.ack_burst, now),
             last_sent_tick: None,
             acked: None,
+            input_limiter: TokenBucket::new(limits.input_rate_per_sec, limits.input_burst, now),
+            last_input_seq: None,
+            pending_inputs: VecDeque::with_capacity(limits.max_pending_inputs),
+            max_pending_inputs: limits.max_pending_inputs,
+            max_input_seq_gap: limits.max_input_seq_gap,
+            last_processed_input: None,
         }
+    }
+
+    /// Largest accepted jump of input sequence numbers.
+    pub fn max_input_seq_gap(&self) -> u32 {
+        self.max_input_seq_gap
+    }
+
+    /// Queues fresh inputs; returns how many old ones were dropped to stay
+    /// within `max_pending_inputs` (client faster than the tick).
+    pub fn queue_inputs(&mut self, batch: &InputBatch) -> usize {
+        let mut dropped = 0usize;
+        for entry in batch.oldest_first() {
+            if self.max_pending_inputs == 0 {
+                dropped = dropped.saturating_add(1);
+                continue;
+            }
+            if self.pending_inputs.len() >= self.max_pending_inputs {
+                self.pending_inputs.pop_front();
+                dropped = dropped.saturating_add(1);
+            }
+            self.pending_inputs.push_back(entry);
+        }
+        dropped
     }
 
     /// Marks the session for disconnect; the first reason wins.

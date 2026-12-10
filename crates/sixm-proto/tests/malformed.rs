@@ -6,8 +6,8 @@
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME, StreamBuffer};
 use sixm_proto::{
     BoundedString, BoundedVec, Channel, Direction, Disconnect, DisconnectCode, EntityState, Hello,
-    MAX_COORD, Message, MessageType, ProtoError, Snapshot, SnapshotAck, Welcome, decode_frame,
-    encode_frame,
+    InputCmd, MAX_COORD, Message, MessageType, PlayerInput, ProtoError, Snapshot, SnapshotAck,
+    Welcome, decode_frame, encode_frame,
 };
 
 /// Decodes `bytes` as whatever type the header names; mirrors the fuzz target.
@@ -19,6 +19,7 @@ fn decode_any(bytes: &[u8], channel: Channel, from: Direction) -> Result<(), Pro
         MessageType::Disconnect => frame.decode::<Disconnect>().map(drop),
         MessageType::Snapshot => frame.decode::<Snapshot>().map(drop),
         MessageType::SnapshotAck => frame.decode::<SnapshotAck>().map(drop),
+        MessageType::PlayerInput => frame.decode::<PlayerInput>().map(drop),
     }
 }
 
@@ -52,6 +53,7 @@ fn samples() -> Vec<(Vec<u8>, Channel, Direction)> {
         server_tick: u64::MAX,
         part: 15,
         part_count: 16,
+        last_processed_input: Some(u32::MAX),
         entities: BoundedVec::try_from(vec![
             EntityState {
                 entity_index: u32::MAX,
@@ -79,6 +81,22 @@ fn samples() -> Vec<(Vec<u8>, Channel, Direction)> {
             encode(&SnapshotAck {
                 last_tick: u64::MAX,
                 history: u32::MAX,
+            }),
+            Channel::Datagram,
+            Direction::ClientToServer,
+        ),
+        (
+            encode(&PlayerInput {
+                newest_seq: u32::MAX,
+                inputs: BoundedVec::try_from(vec![
+                    InputCmd {
+                        x: -127,
+                        y: 127,
+                        flags: InputCmd::KNOWN_FLAGS,
+                    };
+                    PlayerInput::MAX_INPUTS
+                ])
+                .unwrap(),
             }),
             Channel::Datagram,
             Direction::ClientToServer,

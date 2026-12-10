@@ -283,6 +283,7 @@ mod tests {
             server_tick: tick,
             part,
             part_count: parts,
+            last_processed_input: None,
             entities: BoundedVec::try_from(entities).unwrap(),
         }
     }

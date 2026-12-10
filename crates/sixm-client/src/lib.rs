@@ -21,7 +21,8 @@ use rustls_pki_types::CertificateDer;
 use sixm_proto::frame::{StreamBuffer, encode_stream_frame};
 use sixm_proto::{
     BoundedString, Channel, Direction, Disconnect, DisconnectCode, Hello, MessageType,
-    PROTOCOL_VERSION, ProtoError, Snapshot, SnapshotAck, Welcome, decode_frame, encode_frame,
+    PROTOCOL_VERSION, PlayerInput, ProtoError, Snapshot, SnapshotAck, Welcome, decode_frame,
+    encode_frame,
 };
 
 /// Must match the server's ALPN.
@@ -366,6 +367,15 @@ impl<T: ClientTransport> ClientSession<T> {
         self.send_datagram(frame)
     }
 
+    /// Sends a `PlayerInput` datagram (dropped silently if it cannot be sent
+    /// now; the next one repeats the latest inputs).
+    pub fn send_input(&self, input: &PlayerInput) -> Result<(), ClientError> {
+        let mut buf = [0u8; 1 + PlayerInput::MAX_PAYLOAD];
+        let n = encode_frame(input, &mut buf).map_err(ClientError::Protocol)?;
+        let frame = buf.get(..n).ok_or(ClientError::Config("input buffer"))?;
+        self.send_datagram(frame)
+    }
+
     /// Current RTT estimate (measurement only; zero if unknown).
     pub fn rtt(&self) -> Duration {
         self.transport.rtt().unwrap_or_default()
@@ -572,6 +582,7 @@ mod tests {
             server_tick: 5,
             part: 0,
             part_count: 1,
+            last_processed_input: None,
             entities: sixm_proto::BoundedVec::default(),
         };
         let mut good = [0u8; 64];

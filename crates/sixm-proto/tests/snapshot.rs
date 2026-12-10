@@ -23,6 +23,7 @@ fn snapshot(n: usize) -> Snapshot {
         server_tick: u64::MAX,
         part: 0,
         part_count: 1,
+        last_processed_input: Some(u32::MAX),
         entities: BoundedVec::try_from(entities).unwrap(),
     }
 }
@@ -65,8 +66,14 @@ fn rejects_non_finite_and_out_of_range_positions() {
         // Same bytes from a hostile server are rejected on decode.
         let mut bytes = vec![MessageType::Snapshot as u8];
         bytes.extend(
-            postcard::to_allocvec(&(1u64, 0u8, 1u8, vec![(1u32, 1u32, [0.0f32, bad, 0.0])]))
-                .unwrap(),
+            postcard::to_allocvec(&(
+                1u64,
+                0u8,
+                1u8,
+                None::<u32>,
+                vec![(1u32, 1u32, [0.0f32, bad, 0.0])],
+            ))
+            .unwrap(),
         );
         let frame = decode_frame(&bytes, Channel::Datagram, Direction::ServerToClient).unwrap();
         assert_eq!(
@@ -96,13 +103,13 @@ fn rejects_bad_parts() {
 fn rejects_too_many_entities() {
     let mut bytes = vec![MessageType::Snapshot as u8];
     let many = vec![(1u32, 1u32, [0.0f32; 3]); Snapshot::MAX_ENTITIES + 1];
-    bytes.extend(postcard::to_allocvec(&(1u64, 0u8, 1u8, many)).unwrap());
+    bytes.extend(postcard::to_allocvec(&(1u64, 0u8, 1u8, None::<u32>, many)).unwrap());
     // Small entities fit the byte limit, so the element bound must catch it.
     let frame = decode_frame(&bytes, Channel::Datagram, Direction::ServerToClient).unwrap();
     assert_eq!(frame.decode::<Snapshot>(), Err(ProtoError::Malformed));
     // A short payload that *declares* many entities fails without allocating.
     let mut lying = vec![MessageType::Snapshot as u8];
-    lying.extend(postcard::to_allocvec(&(1u64, 0u8, 1u8)).unwrap());
+    lying.extend(postcard::to_allocvec(&(1u64, 0u8, 1u8, None::<u32>)).unwrap());
     lying.push(0x7F); // declares 127 entities, none follow
     let frame = decode_frame(&lying, Channel::Datagram, Direction::ServerToClient).unwrap();
     assert_eq!(frame.decode::<Snapshot>(), Err(ProtoError::Malformed));

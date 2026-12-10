@@ -18,7 +18,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::arithmetic_side_effects)]
 
-use sixm_proto::MAX_COORD;
+use sixm_proto::{InputCmd, MAX_COORD};
 
 /// One tick of player intent. Built only through [`MoveInput::new`], so the
 /// fields are always in range.
@@ -33,10 +33,10 @@ impl MoveInput {
     /// Largest axis magnitude; `-128` is refused so both directions are
     /// symmetric.
     pub const AXIS_MAX: i8 = 127;
-    /// Run instead of walk.
-    pub const FLAG_SPRINT: u8 = 0b0000_0001;
+    /// Run instead of walk (wire definition: [`InputCmd`]).
+    pub const FLAG_SPRINT: u8 = InputCmd::FLAG_SPRINT;
     /// Every flag this version understands; others are refused.
-    pub const KNOWN_FLAGS: u8 = Self::FLAG_SPRINT;
+    pub const KNOWN_FLAGS: u8 = InputCmd::KNOWN_FLAGS;
 
     /// Stick axes in `-127..=127` (right, forward) and flags. `None` for
     /// `-128` or unknown flags (fail closed).
@@ -45,6 +45,20 @@ impl MoveInput {
             return None;
         }
         Some(Self { x, y, flags })
+    }
+
+    /// From the wire format (same checks as the decoder).
+    pub const fn from_wire(cmd: InputCmd) -> Option<Self> {
+        Self::new(cmd.x, cmd.y, cmd.flags)
+    }
+
+    /// To the wire format.
+    pub const fn to_wire(self) -> InputCmd {
+        InputCmd {
+            x: self.x,
+            y: self.y,
+            flags: self.flags,
+        }
     }
 
     pub const fn x(self) -> i8 {

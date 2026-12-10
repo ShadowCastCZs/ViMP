@@ -588,3 +588,243 @@ mod snapshot_ack {
         assert_eq!(s.session(id).unwrap().acked, None);
     }
 }
+
+/// `PlayerInput` (protocol v5): state, ranges, sequence order, budgets and
+/// the bounded queue. Nothing here moves an entity yet (Úloha 3, krok 3).
+mod player_input {
+    use super::*;
+    use sixm_proto::{BoundedVec, InputCmd, MessageType, PlayerInput, SnapshotAck};
+
+    fn input_bytes(newest_seq: u32, xs: &[i8]) -> Vec<u8> {
+        let msg = PlayerInput {
+            newest_seq,
+            inputs: BoundedVec::try_from(
+                xs.iter()
+                    .map(|&x| InputCmd { x, y: 0, flags: 0 })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        };
+        let mut buf = [0u8; 32];
+        let n = encode_frame(&msg, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    fn active(s: &mut Server, now: Instant) -> SessionId {
+        let id = join(s, now);
+        s.tick();
+        let _ = s.take_outgoing();
+        id
+    }
+
+    /// Queued (seq, x) pairs after the next tick.
+    fn queued(s: &mut Server, id: SessionId) -> Vec<(u32, i8)> {
+        s.tick();
+        s.session(id)
+            .unwrap()
+            .pending_inputs
+            .iter()
+            .map(|(seq, i)| (*seq, i.x()))
+            .collect()
+    }
+
+    #[test]
+    fn inputs_queue_once_in_order() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        // Newest first on the wire; 0 then 1 then 2 with redundancy.
+        for bytes in [
+            input_bytes(0, &[10]),
+            input_bytes(1, &[11, 10]),
+            input_bytes(2, &[12, 11, 10]),
+        ] {
+            assert_eq!(
+                s.receive(id, Channel::Datagram, &bytes, now),
+                ReceiveOutcome::Accepted
+            );
+        }
+        assert_eq!(queued(&mut s, id), vec![(0, 10), (1, 11), (2, 12)]);
+        assert_eq!(s.session(id).unwrap().violations, 0);
+    }
+
+    #[test]
+    fn lost_datagram_is_recovered_from_redundancy() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        s.receive(id, Channel::Datagram, &input_bytes(0, &[1]), now);
+        // Datagrams with 1 and 2 were lost; 3 carries 3, 2, 1.
+        s.receive(id, Channel::Datagram, &input_bytes(3, &[4, 3, 2, 1]), now);
+        assert_eq!(queued(&mut s, id), vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
+    }
+
+    #[test]
+    fn stale_and_replayed_inputs_are_dropped_not_punished() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        let first = input_bytes(5, &[5, 4]);
+        assert_eq!(
+            s.receive(id, Channel::Datagram, &first, now),
+            ReceiveOutcome::Accepted
+        );
+        for old in [first.clone(), input_bytes(4, &[4]), input_bytes(1, &[1, 0])] {
+            assert_eq!(
+                s.receive(id, Channel::Datagram, &old, now),
+                ReceiveOutcome::Rejected(Rejection::InputStale)
+            );
+        }
+        assert_eq!(s.session(id).unwrap().violations, 0);
+        assert_eq!(s.datagram_drops(), 3);
+        assert_eq!(queued(&mut s, id), vec![(4, 4), (5, 5)]);
+    }
+
+    #[test]
+    fn huge_sequence_jump_is_a_violation() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        let gap = SessionLimits::default().max_input_seq_gap;
+        // The first input must start near 0.
+        assert_eq!(
+            s.receive(id, Channel::Datagram, &input_bytes(gap, &[1]), now),
+            ReceiveOutcome::Rejected(Rejection::InputSeqJump)
+        );
+        assert!(matches!(
+            s.receive(id, Channel::Datagram, &input_bytes(gap - 1, &[1]), now),
+            ReceiveOutcome::Accepted
+        ));
+        assert_eq!(
+            s.receive(id, Channel::Datagram, &input_bytes(u32::MAX, &[1]), now),
+            ReceiveOutcome::Rejected(Rejection::InputSeqJump)
+        );
+        assert_eq!(s.session(id).unwrap().violations, 2);
+    }
+
+    #[test]
+    fn input_before_active_is_rejected() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = s.connect(now).unwrap();
+        assert!(matches!(
+            s.receive(id, Channel::Datagram, &input_bytes(0, &[1]), now),
+            ReceiveOutcome::Rejected(Rejection::NotAllowedInState { .. })
+        ));
+        let id = join(&mut s, now); // Joining
+        assert!(matches!(
+            s.receive(id, Channel::Datagram, &input_bytes(0, &[1]), now),
+            ReceiveOutcome::Rejected(Rejection::NotAllowedInState { .. })
+        ));
+    }
+
+    #[test]
+    fn out_of_range_input_is_rejected_on_the_wire() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        for raw in [
+            vec![MessageType::PlayerInput as u8, 0, 1, 0x80, 0, 0], // x = -128
+            vec![MessageType::PlayerInput as u8, 0, 1, 0, 0, 0x02], // unknown flag
+            vec![MessageType::PlayerInput as u8, 0, 0],             // no inputs
+            vec![MessageType::PlayerInput as u8, 0, 1, 0, 0],       // truncated
+        ] {
+            assert!(
+                matches!(
+                    s.receive(id, Channel::Datagram, &raw, now),
+                    ReceiveOutcome::Rejected(Rejection::Proto(_))
+                ),
+                "{raw:?}"
+            );
+        }
+        // On the stream the type is invalid.
+        assert!(matches!(
+            s.receive(id, Channel::Stream, &input_bytes(0, &[1]), now),
+            ReceiveOutcome::Rejected(Rejection::Proto(_))
+        ));
+        assert_eq!(s.session(id).unwrap().violations, 5);
+        assert!(queued(&mut s, id).is_empty());
+    }
+
+    #[test]
+    fn input_flood_is_dropped_and_queue_stays_bounded() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        let limits = SessionLimits::default();
+        let mut accepted = 0u32;
+        for seq in 0..200u32 {
+            if s.receive(id, Channel::Datagram, &input_bytes(seq, &[1]), now)
+                == ReceiveOutcome::Accepted
+            {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, limits.input_burst, "own budget");
+        assert_eq!(s.session(id).unwrap().violations, 0, "not punished");
+        assert_eq!(s.session(id).unwrap().pending_disconnect, None);
+        // The tick applies `commands_per_tick` commands; the queue never
+        // holds more than `max_pending_inputs`, the oldest go first.
+        for _ in 0..10 {
+            s.tick();
+            assert!(s.session(id).unwrap().pending_inputs.len() <= limits.max_pending_inputs);
+        }
+        let last = s.session(id).unwrap().pending_inputs.back().copied();
+        assert_eq!(last.map(|(seq, _)| seq), Some(accepted - 1), "newest kept");
+        assert!(s.input_overflows() > 0);
+    }
+
+    #[test]
+    fn acks_and_inputs_at_tick_rate_do_not_starve_each_other() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        s.tick();
+        let sent = s.session(id).unwrap().last_sent_tick.unwrap();
+        let mut buf = [0u8; 32];
+        let n = encode_frame(
+            &SnapshotAck {
+                last_tick: sent,
+                history: 0,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        // One second of both at 30 Hz arrives at once (burst after loss).
+        for seq in 0..30u32 {
+            assert_eq!(
+                s.receive(id, Channel::Datagram, &buf[..n], now),
+                ReceiveOutcome::Accepted
+            );
+            assert_eq!(
+                s.receive(id, Channel::Datagram, &input_bytes(seq, &[1]), now),
+                ReceiveOutcome::Accepted
+            );
+        }
+        assert_eq!(s.datagram_drops(), 0);
+    }
+
+    #[test]
+    fn snapshot_reports_no_processed_input_yet() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        s.receive(id, Channel::Datagram, &input_bytes(0, &[1]), now);
+        s.tick();
+        let out = s.take_outgoing();
+        let frame = out
+            .iter()
+            .find(|o| o.session == id && o.channel == Channel::Datagram)
+            .unwrap();
+        let snap = sixm_proto::decode_frame(
+            &frame.frame,
+            Channel::Datagram,
+            sixm_proto::Direction::ServerToClient,
+        )
+        .unwrap()
+        .decode::<sixm_proto::Snapshot>()
+        .unwrap();
+        // Applying inputs comes in krok 3; until then nothing is processed.
+        assert_eq!(snap.last_processed_input, None);
+    }
+}

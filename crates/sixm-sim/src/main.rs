@@ -335,6 +335,7 @@ fn hold_fraction(traces: &[ClientTrace], delay_ticks: f64) -> f64 {
                     server_tick: a.tick,
                     part: 0,
                     part_count: 1,
+                    last_processed_input: None,
                     entities: BoundedVec::default(),
                 };
                 interp.on_snapshot(&snap, a.at);

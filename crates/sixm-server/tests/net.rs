@@ -769,3 +769,48 @@ fn limits_that_could_fill_the_queue_are_refused() {
         );
     }
 }
+
+/// Protocol v5 end to end: a client streams `PlayerInput` at tick rate with
+/// redundancy over real QUIC; nothing is rejected and snapshots keep coming.
+#[test]
+fn client_streams_inputs_over_quic() {
+    use sixm_proto::{BoundedVec, InputCmd, PlayerInput};
+    let cert = dev_cert();
+    let server = start(&cert, SessionLimits::default());
+    let cfg = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    let snapshot_after = rt.block_on(async {
+        let mut conn = connect(&cfg).await.unwrap();
+        let mut history: Vec<InputCmd> = Vec::new();
+        for seq in 0..60u32 {
+            let x = i8::try_from(seq % 100).unwrap();
+            history.insert(
+                0,
+                InputCmd {
+                    x,
+                    y: -x,
+                    flags: InputCmd::FLAG_SPRINT,
+                },
+            );
+            history.truncate(PlayerInput::MAX_INPUTS);
+            let input = PlayerInput {
+                newest_seq: seq,
+                inputs: BoundedVec::try_from(history.clone()).unwrap(),
+            };
+            conn.raw.send_input(&input).unwrap();
+            tokio::time::sleep(Duration::from_millis(33)).await;
+        }
+        let mut rejected = 0;
+        let got = conn.raw.recv_snapshot(&mut rejected).await.is_ok();
+        conn.raw.close().await;
+        got
+    });
+    drop(rt);
+    let state = server.shutdown().unwrap();
+    assert!(snapshot_after, "session survived the input stream");
+    assert_eq!(state.rejections(), 0);
+    // Krok 2 only queues inputs (the tick applies them from krok 3), so the
+    // bounded queue keeps the newest and drops the rest.
+    let kept = u64::try_from(SessionLimits::default().max_pending_inputs).unwrap();
+    assert!(state.input_overflows() <= 60 - kept);
+}

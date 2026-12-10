@@ -1,0 +1,24 @@
+# 6M server configuration (SIXM_CONFIG=path/to/this/file).
+# Flat TOML subset: `key = value`, `#` comments, strings in double quotes
+# without escapes (use forward slashes in paths). Unknown or repeated keys
+# are errors. Environment variables (SIXM_BIND, ...) override this file.
+# Secrets are never read from here: the dev test token comes only from
+# SIXM_DEV_TOKEN. All values below are the defaults.
+
+# UDP address for QUIC. Loopback only until P0/P1 are complete (SECURITY.md §3).
+bind = "127.0.0.1:7777"
+
+# Simulation tick rate, 1..=128 Hz.
+tick_rate_hz = 30
+
+# Concurrent client sessions, 1..=1024.
+max_clients = 64
+
+# Area of interest radius in metres, 1..=10000.
+aoi_radius_m = 150
+
+# TLS certificate chain and private key (PEM). Relative paths are resolved
+# against this file's directory. Required to start; `sixm-sim devcert`
+# creates dev ones.
+# cert = "../dev-certs/cert.pem"
+# key = "../dev-certs/key.pem"

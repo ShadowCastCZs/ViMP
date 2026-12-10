@@ -1,9 +1,11 @@
 //! `sixm-server` binary: QUIC endpoint (ADR-0001) plus tick thread.
 //!
-//! Required: `SIXM_CERT`, `SIXM_KEY` (PEM; `sixm-sim devcert` creates dev
-//! ones). Optional: `SIXM_BIND`, `SIXM_TICK_RATE`, `SIXM_MAX_CLIENTS`,
-//! `SIXM_RUN_SECONDS` (stop after N seconds) and, only in a `dev-insecure`
-//! build, `SIXM_DEV_TOKEN`.
+//! Configuration: optional file `SIXM_CONFIG` (see
+//! `config/server.example.toml`), overridden by environment variables
+//! (`config::ServerConfig::from_env`). Required: certificate and key (PEM;
+//! `cert`/`key` in the file or `SIXM_CERT`/`SIXM_KEY`; `sixm-sim devcert`
+//! creates dev ones). Also `SIXM_RUN_SECONDS` (stop after N seconds) and,
+//! only in a `dev-insecure` build, `SIXM_DEV_TOKEN`.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -37,7 +39,9 @@ fn main() -> ExitCode {
         }
     };
     let (Some(cert), Some(key)) = (cfg.cert_path.clone(), cfg.key_path.clone()) else {
-        tracing::error!("SIXM_CERT and SIXM_KEY are required (dev: `sixm-sim devcert`)");
+        tracing::error!(
+            "certificate and key are required: cert/key in SIXM_CONFIG or SIXM_CERT/SIXM_KEY (dev: `sixm-sim devcert`)"
+        );
         return ExitCode::FAILURE;
     };
     let identity = match TlsIdentity::from_pem_files(&cert, &key) {

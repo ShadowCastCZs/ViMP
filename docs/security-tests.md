@@ -17,6 +17,7 @@
 | §8 Limit neověřených spojení, timeouty | `tick.rs`: `pending_handshakes_are_capped`, `handshake_timeout_disconnects_silent_sessions`, `server_full_and_world_full`; retry token v `net.rs` (každé spojení) |
 | Brána M2: reconnect a timeout | `memory.rs`: `reconnect_gets_new_session_and_old_entity_despawns`, `client_close_ends_session`; `net.rs`: `vanished_client_is_dropped_and_can_reconnect` (síť zmizí bez QUIC close → idle timeout), `handshake_is_retried_after_timeout`; klient `only_transient_errors_are_retried`, `backoff_doubles_and_is_capped` |
 | §8 Jeden klient nezastaví ostatní (SECURITY §1 H4) | `net.rs`: `noisy_clients_cannot_starve_honest_handshake` (hluční klienti při ticku zpracujícím 1 rámec nepřipraví poctivého o handshake; před opravou selhal), `limits_that_could_fill_the_queue_are_refused` |
+| §2 Bezpečné výchozí konfigurace, fail closed; §13 žádná tajemství | `config.rs`: `malformed_files_are_rejected_with_line` (neznámý/opakovaný klíč, sekce, neukončený řetězec, tajemství v souboru), `file_values_are_validated_like_env` (loopback, rozsahy), `oversized_file_is_rejected`, `errors_never_echo_file_contents`, `refuses_non_loopback_bind` |
 | §8 [P1] Rate limit podle IP, opakovaný handshake | **chybí** – `TODO.md` |
 | §3 Dev zkratky nejdou do release | CI: `! cargo check --release … --features dev-insecure`; `config.rs`: `bench_world_needs_dev_insecure`, test tokenu bez featury |
 | §9 Autentizace (dev token) | `auth.rs` unit testy; `net.rs`: `wrong_token_is_rejected` |

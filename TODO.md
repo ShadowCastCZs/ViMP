@@ -1,7 +1,7 @@
 # TODO.md – 6M
 (max ~30 řádků; hotové smaž nebo sbal)
 
-## Teď (Úloha 2: krok 5 v ROADMAP)
+## Teď (Úloha 2 hotová; další úloha z ROADMAP)
 - [ ] Opuštěný pokus o handshake (klient to vzdal, jeho close se ztratil) drží slot do idle timeoutu (10 s) → u plného serveru `ServerFull`. Řešení: převzetí session podle identity hráče (až bude identita) nebo kratší timeout pro neaktivní spojení
 - [ ] M7: zátěžový test přes skutečnou síť (úzké hrdlo, burst ztráty, Linux server) – co spike neověřil
 - [ ] M5: grid místo O(n²) průchodu AOI; delty + kvantizace (64 klientů v jednom bodě = 28,5 kB/s > 20 kB/s)
@@ -12,7 +12,6 @@
 - [ ] Omezit logování odmítnutých zpráv (SECURITY §13, P1) – zatím `debug` na každou, `warn` jen při odpojení
 - [ ] Porušení session nikdy neubývají ani v čase → nahradit skórováním v čase (SECURITY §6, P1)
 - [ ] `connect` počítá rozpracované handshaky průchodem všech session (O(n), n ≤ max_clients) – při růstu limitu držet čítač
-- [ ] Konfigurační soubor (zatím jen env) – `AGENTS.md` › Konvence
 - [ ] Ověřit v Claude Code: názvy modelů, `model:` a `allowed-tools` ve skillech, syntaxe hooků
 
 ## Dev zkratky k odstranění (SECURITY §3)

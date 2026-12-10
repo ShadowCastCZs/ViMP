@@ -1,11 +1,10 @@
 # TODO.md – 6M
 (max ~30 řádků; hotové smaž nebo sbal)
 
-## Teď (S1 uzavřen; další úloha podle ROADMAP)
-- [ ] Herní klient: vlastní vznik postav (`VI_CREATE_PED_ASYNC` + interní funkce enginu, model podle hráče) místo převzetí NPC; animace pohybu (`TASK_*`/blend místo teleportu); natočení ve snapshotu (protokol); vstup (`IS_CONTROL_PRESSED`); vozidla
-- [ ] Adaptér: pokrytí ticku 82 % snímků (háček jen na `PLAYER_PED_ID`) – hledat nativní funkci volanou každý snímek; korekce vrací postavu až po ~1 s
+## Teď (Úloha 5 = herní klient, kroky v ROADMAP)
+- [ ] Úloha 5 mimo rozsah, později: vozidla (synchronizace aut), vstup (`IS_CONTROL_PRESSED`), vzhled postav, zbraně a poškození
+- [ ] Korekce vlastní postavy vrací až po ~1 s (30 ticků) – ověřit, zda kratší neruší hru (krok 5)
 - [ ] Pohyb klientem: první stav po připojení umístí postavu volně (spawn určí server v M8); příznak „ve vozidle“ (vyšší limit) server neověří; pohyb pod limity (speedhack, zdi) nepoznáme → statistika M7/M8
-- [ ] Testovací úprava hry: ostatní mody jsou na testovacím PC dočasně vypnuté (složka `mods-off`, postup v `OBNOVENI.txt`), vrátit po S1
 - [ ] Opuštěný pokus o handshake (klient to vzdal, jeho close se ztratil) drží slot do idle timeoutu (10 s) → u plného serveru `ServerFull`. Řešení: převzetí session podle identity hráče (až bude identita) nebo kratší timeout pro neaktivní spojení
 - [ ] `f32` daleko od počátku: při 1 000 km je krok `f32` 6 cm (pohyb za tick 17 cm) → souřadnice relativně k buňce gridu (až podle velikosti mapy hry, S1)
 - [ ] Hodiny klienta a serveru: klient tikající rychleji než server přeplní frontu vstupů (8) a ztratí vstupy → korekce. Na jednom stroji se neprojevilo; řešit odhadem serverového ticku / jemným zrychlením klienta (M7, skutečná síť)

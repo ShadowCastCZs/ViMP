@@ -3,7 +3,7 @@
 
 **Aktualizováno:** 10. 12. 2026
 
-- **Milník:** M0–M5 jádro – **Úlohy 1–4 hotové, M5 přijat, S1 uzavřen 2026-12-10**. **Další krok:** vybrat další úlohu (kandidáti: herní klient – vlastní postavy, animace, vstup; nebo M6 NPC)
+- **Milník:** M0–M5 jádro – **Úlohy 1–4 hotové, M5 přijat, S1 uzavřen 2026-12-10**. **Zvolena Úloha 5 (herní klient)**, kroky v ROADMAP. **Další krok:** Úloha 5, krok 1 (natočení ve snapshotu, protokol v9)
 - **S1 (2026-12-10):** hra = Xbox Series build pod LarpCity (GPL); `sixm-game` (Windows DLL z `Larp\mods`, samostatný bez ViceHook): najde 6820 natives, tick háčkem na `PLAYER_PED_ID` (82 % snímků při ~25 fps), čtení/zápis pozice, natočení, zdraví. **Rozhodnutí uživatele:** pohyb vlastní postavy počítá hra, klient posílá `PlayerState` (protokol v8), server ověřuje (`client_movement`; jedno porušení na incident, klient se vrátí na serverovou pozici). **Prototyp ve hře potvrzen:** robot `sixm-sim follow` zobrazen na převzaté postavě, sleduje hráče; spojení stabilní, 1 odmítnutí (skok při načtení). Tabulka v `docs/adapter-capabilities.md`
 - **Úloha 4 (M5, 2026-12-10):** `aoi::SpatialGrid`; v6 kvantizace 1/128 m (vlastní entita přesně); v7 delta snapshoty proti poslednímu potvrzenému ticku (historie na session max. 32 ticků / 4096 entit 🧪, klient skládá fail closed, stav max. 4096 entit, fuzz `snapshot_buffer`); byte budget 12 kB/s payloadu 🧪 s prioritou (zastarání × blízkost, ≥ 1 s přednostně, opakování hodnot po bázi → klient nikdy neukáže starší stav), metriky `deferred_changes`, `max_deferred_age`
 - **Akceptace M5** (64 klientů, proxy RTT ~120 ms, v5 = před Úlohou 4 → M5):

@@ -83,17 +83,17 @@ Herní adaptér (dle S1), resources a sandbox (P2), admin panel (RBAC, MFA, audi
 | Škálování | benchmarky 2/10/32/64 klientů |
 | Bezpečnost | fuzz dekodéru, malformované/obří pakety, replay, rate limity, oprávnění (od M2, plně do M8) |
 
-## 🎯 Aktuální úloha pro agenta: Úloha 4 (M5 – grid, kvantizace, delty, byte budget) – ✅ hotová, M5 přijat 2026-12-10 (akceptace ve `STATUS.md`); další úlohu vybrat
-**Hotovo:** Úloha 1 (tenký řez M0–M3), Úloha 2 (brány M0–M3), Úloha 3 (M4: vstupy, predikce, reconciliation; akceptace ve `STATUS.md`).
+## 🎯 Aktuální úloha pro agenta: Úloha 5 (herní klient – z prototypu S1 použitelný klient)
+**Hotovo:** Úloha 1 (tenký řez M0–M3), Úloha 2 (brány M0–M3), Úloha 3 (M4), Úloha 4 (M5: grid, kvantizace, delty, byte budget; akceptace ve `STATUS.md`), spike S1 (adaptér `sixm-game`, pohyb počítá hra a server ho ověřuje, prototyp synchronizace potvrzen ve hře; `docs/adapter-capabilities.md`).
 
-Cíl: provoz na klienta v rozpočtu i v nejhorším případě (dnes 64 klientů v jednom bodě = **28,5 kB/s** > 20 kB/s) a AOI bez průchodu všemi entitami pro každého klienta. Každý krok měří B/s a tick time před a po.
-1. ✅ **Spatial grid pro AOI:** rovnoměrná mřížka (velikost buňky odvozená od poloměru AOI), entity v buňkách aktualizované při pohybu, dotaz jen přes sousední buňky; výsledek shodný s dnešním průchodem (test proti hrubé síle), benchmark tick time pro 64 a ~2000 entit.
-2. ✅ **Kvantizace pozic (protokol v6):** pozice na drátě jako buňka + offset v pevné řádové čárce (cílová přesnost ≤ 1 cm 🧪) místo 3 × `f32`; limity a validace rozsahů, negativní testy, fuzz (skill `new-message`). Změna protokolu → nejsilnější model.
-3. ✅ **Delta snapshoty proti ack (protokol v7):** server drží pro každou session omezenou historii odeslaných stavů; posílá jen změněné, nové a zaniklé entity proti poslednímu potvrzenému ticku, bez potvrzení plný stav. Klient skládá stav z báze; neznámá báze = plný stav. Paměť na session omezená, žádná alokace podle hodnot od klienta (ack je jen výběr z historie serveru).
-4. ✅ **Byte budget a prioritní replikace:** rozpočet bajtů na klienta a tick; priorita podle vzdálenosti a doby od poslední aktualizace, vlastní entita vždy; omezená doba, po kterou entita v AOI zůstane bez aktualizace.
-5. ✅ **Měření a akceptace (`sixm-sim`):** rozmístění 1000 m / 300 m / jeden bod, 64 klientů, ztráta 0/5/20 %: down B/s na klienta, tick p99, interpolační zastavení, korekce predikce (nesmí se zhoršit). Hypotéza 🧪: nejhorší případ ≤ 20 kB/s průměr a ≤ 50 kB/s špička, tick p99 se nezhorší o víc než 2×, predikce dál 0 korekcí bez ztráty.
+Cíl: dva a více hráčů se ve hře vidí věrohodně – správně natočené postavy, animace chůze a běhu místo klouzání, vlastní postavy místo převzatých NPC, tick v každém snímku. Každý krok ověřený ve hře (log adaptéru + vizuální kontrola uživatelem) a s testy bez hry, kde to jde.
+1. **Natočení ve snapshotu (protokol v9):** server si u entity drží natočení z `PlayerState` a posílá ho kvantizované (u16 přes 2π) s ostatními entitami; klient ho použije místo odhadu ze směru pohybu. Skill `new-message` (limity, validace, negativní testy, fuzz), změna protokolu → nejsilnější model.
+2. **Animace pohybu loutek:** postava jde za interpolovanou pozicí herní úlohou pohybu (`TASK_GO_STRAIGHT_TO_COORD` / rychlost chůze a běhu) místo teleportu každý snímek, teleport jen při chybě > 3 m 🧪. Měřit chybu pozice loutky proti serveru (p50/p99) a ověřit vizuálně.
+3. **Tick v každém snímku:** najít nativní funkci volanou jednou za snímek jedním vláknem (nebo jiné místo háčku); cíl ≥ 95 % snímků 🧪 při ~25 fps (dnes 82 %).
+4. **Vlastní postavy (časově omezený výzkum):** vznik postav přes `VI_CREATE_PED_ASYNC` (asynchronní úloha, interní funkce enginu podle buildu); model podle hráče. Neúspěch = zůstávají převzaté postavy, výsledek do tabulky schopností.
+5. **Akceptace:** hra + 2 roboti (`sixm-sim follow`), ideálně druhý hráč na jiném PC v LAN: 10 min bez odpojení a bez falešných odmítnutí pohybu, chyba pozice loutky při chůzi p99 < 1 m 🧪, animace a natočení vizuálně v pořádku; tick serveru a B/s v rozpočtu.
 
-Mimo rozsah: různé frekvence podle typu entity (až s NPC a vozidly v M6), zákryt (occlusion), kolize. Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
+Mimo rozsah: vozidla (synchronizace aut), zbraně a poškození, vzhled postav (oblečení), vstup a chat, launcher. Hotovo = splněno Definition of done z `AGENTS.md`.
 
 ## Rozhodnutí
 | Téma | Stav |

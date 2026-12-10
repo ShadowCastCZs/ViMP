@@ -27,12 +27,17 @@ pub struct SessionLimits {
     pub inbox_capacity: usize,
     /// Commands applied per session per tick (rest wait for the next tick).
     pub commands_per_tick: usize,
-    /// Messages per second accepted from the client (all types).
+    /// Messages per second accepted from the client (all types without an
+    /// own budget).
     pub rate_per_sec: u32,
     /// Burst size of the rate limiter.
     pub rate_burst: u32,
-    /// Rejected messages tolerated before the session is disconnected.
+    /// Violation score above which the session is disconnected. Each
+    /// rejected message adds 1 (SECURITY.md §6: scoring over time).
     pub max_violations: u32,
+    /// The score drops by 1 per this interval, so rare mistakes of an honest
+    /// client are forgiven while a burst still disconnects. 🧪
+    pub violation_decay: Duration,
     /// Time a session may stay before `Active` (no valid `Hello` yet).
     pub handshake_timeout: Duration,
     /// Sessions allowed to be in the handshake at once (SECURITY.md §8:
@@ -62,6 +67,7 @@ impl Default for SessionLimits {
             rate_per_sec: 60,
             rate_burst: 30,
             max_violations: 8,
+            violation_decay: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(5),
             max_pending_handshakes: 16,
             ack_rate_per_sec: 40,
@@ -250,7 +256,10 @@ pub struct Session {
     pub state: SessionState,
     pub inbox: BoundedQueue<Command>,
     pub limiter: TokenBucket,
+    /// Violation score (see [`Session::add_violation`]); read-only outside.
     pub violations: u32,
+    violations_at: Instant,
+    violation_decay: Duration,
     pub entity: Option<EntityId>,
     pub pending_disconnect: Option<DisconnectReason>,
     pub connected_at: Instant,
@@ -280,6 +289,8 @@ impl Session {
             inbox: BoundedQueue::new(limits.inbox_capacity),
             limiter: TokenBucket::new(limits.rate_per_sec, limits.rate_burst, now),
             violations: 0,
+            violations_at: now,
+            violation_decay: limits.violation_decay,
             entity: None,
             pending_disconnect: None,
             connected_at: now,
@@ -316,6 +327,44 @@ impl Session {
             self.pending_inputs.push_back(entry);
         }
         dropped
+    }
+
+    /// Adds one violation after letting the score decay to `now`; returns
+    /// the new score. Integer arithmetic only, never overflows.
+    pub fn add_violation(&mut self, now: Instant) -> u32 {
+        self.decay_violations(now);
+        self.violations = self.violations.saturating_add(1);
+        self.violations
+    }
+
+    /// Current score at `now` (applies the decay).
+    pub fn violation_score(&mut self, now: Instant) -> u32 {
+        self.decay_violations(now);
+        self.violations
+    }
+
+    fn decay_violations(&mut self, now: Instant) {
+        let interval = self.violation_decay.as_nanos();
+        if interval == 0 || self.violations == 0 {
+            // Nothing to forgive; restart the clock so a later first
+            // violation does not inherit idle time.
+            self.violations_at = now;
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.violations_at).as_nanos();
+        let steps = elapsed.checked_div(interval).unwrap_or(0);
+        if steps == 0 {
+            return;
+        }
+        let steps_u32 = u32::try_from(steps).unwrap_or(u32::MAX);
+        self.violations = self.violations.saturating_sub(steps_u32);
+        // Keep the remainder so decay is exact over many calls.
+        let used = u64::try_from(steps.saturating_mul(interval)).unwrap_or(u64::MAX);
+        self.violations_at = self
+            .violations_at
+            .checked_add(Duration::from_nanos(used))
+            .unwrap_or(now)
+            .min(now);
     }
 
     /// Marks the session for disconnect; the first reason wins.
@@ -400,5 +449,37 @@ mod tests {
         s.disconnect(DisconnectReason::InboxOverflow);
         s.disconnect(DisconnectReason::ClientClosed);
         assert_eq!(s.pending_disconnect, Some(DisconnectReason::InboxOverflow));
+    }
+
+    #[test]
+    fn violation_score_decays_one_per_interval() {
+        let limits = SessionLimits::default();
+        let now = Instant::now();
+        let decay = limits.violation_decay;
+        let mut s = Session::new(SessionId(1), &limits, now);
+        for _ in 0..5 {
+            s.add_violation(now);
+        }
+        assert_eq!(s.violation_score(now), 5);
+        assert_eq!(s.violation_score(now + decay - Duration::from_millis(1)), 5);
+        assert_eq!(s.violation_score(now + decay), 4);
+        // The remainder carries over: at 2.5 intervals, one more step.
+        assert_eq!(s.violation_score(now + decay * 2 + decay / 2), 3);
+        assert_eq!(s.violation_score(now + decay * 100), 0);
+        // Time going backwards never adds or removes anything.
+        assert_eq!(s.add_violation(now), 1);
+    }
+
+    #[test]
+    fn idle_time_is_not_banked() {
+        let limits = SessionLimits::default();
+        let now = Instant::now();
+        let mut s = Session::new(SessionId(1), &limits, now);
+        // A long clean period does not pre-pay future violations.
+        let later = now + limits.violation_decay * 50;
+        for _ in 0..3 {
+            s.add_violation(later);
+        }
+        assert_eq!(s.violation_score(later), 3);
     }
 }

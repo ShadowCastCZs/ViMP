@@ -1,7 +1,7 @@
 //! Benchmark world (`dev-insecure` only, removed by M7 load tests): entities
 //! spread over a square and moving on circles, so AOI and bytes/s can be
-//! measured with realistic spatial distribution. Server-side only; clients
-//! still cannot move anything.
+//! measured with realistic spatial distribution. Server-side only; an entity
+//! whose player sends inputs is moved by them instead.
 
 /// Movement radius of each entity (metres).
 const CIRCLE_M: f64 = 5.0;
@@ -29,14 +29,15 @@ impl BenchWorld {
         let h = splitmix(u64::from(index));
         let unit = |bits: u64| (bits & 0xFFFF_FFFF) as f64 / f64::from(u32::MAX) - 0.5;
         let home_x = unit(h) * self.area_m;
-        let home_z = unit(h >> 32) * self.area_m;
+        let home_y = unit(h >> 32) * self.area_m;
         let phase = (h % 360) as f64 * std::f64::consts::PI / 180.0;
         let t = tick as f64 / self.tick_rate_hz;
         let angle = phase + t * std::f64::consts::TAU / LAP_S;
+        // x/y horizontal, z up (as `sixm-movement`).
         [
             (home_x + CIRCLE_M * angle.cos()) as f32,
+            (home_y + CIRCLE_M * angle.sin()) as f32,
             0.0,
-            (home_z + CIRCLE_M * angle.sin()) as f32,
         ]
     }
 }

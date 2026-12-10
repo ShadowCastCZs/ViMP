@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use sixm_movement::{MoveParams, MoveState, step};
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME};
 use sixm_proto::{
     BoundedVec, Channel, Disconnect, EntityState, MAX_COORD, Message, PROTOCOL_VERSION, Snapshot,
@@ -79,6 +80,9 @@ pub struct Server {
     datagram_drops: u64,
     /// Inputs dropped because a client sent faster than the tick.
     input_overflows: u64,
+    /// Movement rules for player inputs (`None` only for an invalid tick
+    /// rate, which config validation already refuses).
+    move_params: Option<MoveParams>,
     #[cfg(feature = "dev-insecure")]
     bench: Option<crate::bench_world::BenchWorld>,
 }
@@ -89,6 +93,7 @@ impl Server {
         let bench = cfg
             .bench_area_m
             .map(|area| crate::bench_world::BenchWorld::new(area, cfg.tick_rate_hz));
+        let move_params = MoveParams::for_tick_rate(cfg.tick_rate_hz).filter(MoveParams::is_valid);
         Self {
             cfg,
             limits,
@@ -103,6 +108,7 @@ impl Server {
             snapshot_truncations: 0,
             datagram_drops: 0,
             input_overflows: 0,
+            move_params,
             #[cfg(feature = "dev-insecure")]
             bench,
         }
@@ -171,11 +177,11 @@ impl Server {
                     self.datagram_drops = self.datagram_drops.saturating_add(1);
                 } else if rejection != Rejection::SessionClosing {
                     self.rejections = self.rejections.saturating_add(1);
-                    session.violations = session.violations.saturating_add(1);
+                    let score = session.add_violation(now);
                     tracing::debug!(session = %id, ?rejection, "message rejected");
                     if let Some(reason) = rejection.fatal_reason() {
                         session.disconnect(reason);
-                    } else if session.violations > self.limits.max_violations {
+                    } else if score > self.limits.max_violations {
                         session.disconnect(DisconnectReason::TooManyViolations);
                     }
                 }
@@ -242,6 +248,8 @@ impl Server {
                 }
             }
         }
+
+        self.simulate_inputs();
 
         let timeout = self.limits.handshake_timeout;
         for session in self.sessions.values_mut() {
@@ -367,10 +375,54 @@ impl Server {
         let Some(bench) = self.bench else {
             return;
         };
-        let ids: Vec<EntityId> = self.world.iter().map(|(id, _)| id).collect();
+        // Players that send inputs move by them; the bench world only moves
+        // entities whose owner has not sent any input yet.
+        let ids: Vec<EntityId> = self
+            .world
+            .iter()
+            .filter(|(_, e)| {
+                e.owner
+                    .and_then(|owner| self.sessions.get(&owner))
+                    .is_none_or(|s| s.last_processed_input.is_none())
+            })
+            .map(|(id, _)| id)
+            .collect();
         for id in ids {
             let pos = bench.position(id.index, self.tick);
             self.set_entity_position(id, pos);
+        }
+    }
+
+    /// Applies at most one queued input per active session and tick with the
+    /// shared movement step (`sixm-movement`), so a client that sends inputs
+    /// faster than the tick does not move faster. No input = no movement.
+    fn simulate_inputs(&mut self) {
+        let Some(params) = self.move_params else {
+            return;
+        };
+        for session in self.sessions.values_mut() {
+            if session.state != SessionState::Active || session.pending_disconnect.is_some() {
+                continue;
+            }
+            let Some(entity) = session.entity else {
+                continue;
+            };
+            let Some((seq, input)) = session.pending_inputs.pop_front() else {
+                continue;
+            };
+            session.last_processed_input = Some(seq);
+            if let Some(e) = self.world.get_mut(entity) {
+                // `step` clamps to the world limit, so the position stays
+                // encodable.
+                e.position = step(
+                    MoveState {
+                        position: e.position,
+                    },
+                    input,
+                    &params,
+                )
+                .position;
+            }
         }
     }
 

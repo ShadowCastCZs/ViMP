@@ -589,8 +589,8 @@ mod snapshot_ack {
     }
 }
 
-/// `PlayerInput` (protocol v5): state, ranges, sequence order, budgets and
-/// the bounded queue. Nothing here moves an entity yet (Úloha 3, krok 3).
+/// `PlayerInput` (protocol v5): state, ranges, sequence order, budgets, the
+/// bounded queue and one applied input per tick.
 mod player_input {
     use super::*;
     use sixm_proto::{BoundedVec, InputCmd, MessageType, PlayerInput, SnapshotAck};
@@ -617,15 +617,19 @@ mod player_input {
         id
     }
 
-    /// Queued (seq, x) pairs after the next tick.
-    fn queued(s: &mut Server, id: SessionId) -> Vec<(u32, i8)> {
-        s.tick();
-        s.session(id)
-            .unwrap()
-            .pending_inputs
-            .iter()
-            .map(|(seq, i)| (*seq, i.x()))
-            .collect()
+    /// Sequence numbers applied, one entry per tick that applied one.
+    fn applied(s: &mut Server, id: SessionId, ticks: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut last = s.session(id).unwrap().last_processed_input;
+        for _ in 0..ticks {
+            s.tick();
+            let now = s.session(id).unwrap().last_processed_input;
+            if now != last {
+                out.push(now.unwrap());
+                last = now;
+            }
+        }
+        out
     }
 
     #[test]
@@ -644,7 +648,11 @@ mod player_input {
                 ReceiveOutcome::Accepted
             );
         }
-        assert_eq!(queued(&mut s, id), vec![(0, 10), (1, 11), (2, 12)]);
+        assert_eq!(
+            applied(&mut s, id, 6),
+            vec![0, 1, 2],
+            "one per tick, in order"
+        );
         assert_eq!(s.session(id).unwrap().violations, 0);
     }
 
@@ -656,7 +664,7 @@ mod player_input {
         s.receive(id, Channel::Datagram, &input_bytes(0, &[1]), now);
         // Datagrams with 1 and 2 were lost; 3 carries 3, 2, 1.
         s.receive(id, Channel::Datagram, &input_bytes(3, &[4, 3, 2, 1]), now);
-        assert_eq!(queued(&mut s, id), vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
+        assert_eq!(applied(&mut s, id, 6), vec![0, 1, 2, 3]);
     }
 
     #[test]
@@ -677,7 +685,7 @@ mod player_input {
         }
         assert_eq!(s.session(id).unwrap().violations, 0);
         assert_eq!(s.datagram_drops(), 3);
-        assert_eq!(queued(&mut s, id), vec![(4, 4), (5, 5)]);
+        assert_eq!(applied(&mut s, id, 4), vec![4, 5]);
     }
 
     #[test]
@@ -743,7 +751,7 @@ mod player_input {
             ReceiveOutcome::Rejected(Rejection::Proto(_))
         ));
         assert_eq!(s.session(id).unwrap().violations, 5);
-        assert!(queued(&mut s, id).is_empty());
+        assert!(applied(&mut s, id, 3).is_empty());
     }
 
     #[test]
@@ -804,11 +812,18 @@ mod player_input {
         assert_eq!(s.datagram_drops(), 0);
     }
 
+    fn own_position(s: &Server, id: SessionId) -> [f32; 3] {
+        let entity = s.session(id).unwrap().entity.unwrap();
+        s.entity(entity).unwrap().position
+    }
+
     #[test]
-    fn snapshot_reports_no_processed_input_yet() {
+    fn snapshot_reports_last_processed_input() {
         let now = Instant::now();
         let mut s = server(4, 16);
         let id = active(&mut s, now);
+        s.tick();
+        let _ = s.take_outgoing();
         s.receive(id, Channel::Datagram, &input_bytes(0, &[1]), now);
         s.tick();
         let out = s.take_outgoing();
@@ -824,7 +839,137 @@ mod player_input {
         .unwrap()
         .decode::<sixm_proto::Snapshot>()
         .unwrap();
-        // Applying inputs comes in krok 3; until then nothing is processed.
-        assert_eq!(snap.last_processed_input, None);
+        assert_eq!(snap.last_processed_input, Some(0));
+        // The snapshot shows the position after that input.
+        let own = snap.entities.as_slice()[0].position;
+        assert_eq!(own, own_position(&s, id));
+        assert!(own[0] > 0.0);
+    }
+
+    #[test]
+    fn movement_matches_the_shared_step() {
+        use sixm_movement::{MoveInput, MoveParams, MoveState, step};
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        let params = MoveParams::for_tick_rate(30).unwrap();
+        let mut expected = MoveState {
+            position: own_position(&s, id),
+        };
+        let xs: [i8; 4] = [127, -60, 0, 33];
+        for (seq, &x) in (0u32..).zip(&xs) {
+            s.receive(id, Channel::Datagram, &input_bytes(seq, &[x]), now);
+            s.tick();
+            expected = step(expected, MoveInput::new(x, 0, 0).unwrap(), &params);
+            assert_eq!(own_position(&s, id), expected.position, "bit-identical");
+        }
+        // No input: the player stays.
+        s.tick();
+        assert_eq!(own_position(&s, id), expected.position);
+    }
+
+    /// Sending many inputs at once gives no extra speed: at most one input
+    /// per tick moves the player.
+    #[test]
+    fn faster_inputs_do_not_move_faster() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = active(&mut s, now);
+        let start = own_position(&s, id);
+        let mut seq = 0u32;
+        for _ in 0..10 {
+            // Ten ticks' worth of full-speed sprint inputs per tick.
+            for _ in 0..10 {
+                s.receive(id, Channel::Datagram, &sprint_bytes(seq), now);
+                seq += 1;
+            }
+            s.tick();
+        }
+        let p = sixm_movement::MoveParams::for_tick_rate(30).unwrap();
+        let moved = own_position(&s, id)[0] - start[0];
+        assert!(moved <= 10.0 * p.sprint_speed_mps * p.dt + 1e-4, "{moved}");
+        assert!(moved > 0.0);
+    }
+
+    fn sprint_bytes(seq: u32) -> Vec<u8> {
+        let msg = PlayerInput {
+            newest_seq: seq,
+            inputs: BoundedVec::try_from(vec![InputCmd {
+                x: 127,
+                y: 0,
+                flags: InputCmd::FLAG_SPRINT,
+            }])
+            .unwrap(),
+        };
+        let mut buf = [0u8; 32];
+        let n = encode_frame(&msg, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+}
+
+/// SECURITY.md §6 / H16: the violation score decays over time.
+mod violation_score {
+    use super::*;
+
+    const GARBAGE: &[u8] = &[0x7F];
+
+    #[test]
+    fn rare_mistakes_are_forgiven() {
+        let start = Instant::now();
+        let mut s = server(4, 16);
+        let id = join(&mut s, start);
+        let decay = SessionLimits::default().violation_decay;
+        // One bad message per decay interval for a long time.
+        for i in 0..100u32 {
+            let at = start + decay * i;
+            assert!(matches!(
+                s.receive(id, Channel::Stream, GARBAGE, at),
+                ReceiveOutcome::Rejected(_)
+            ));
+            assert!(s.session(id).unwrap().violations <= 1, "at {i}");
+            assert_eq!(s.session(id).unwrap().pending_disconnect, None);
+        }
+    }
+
+    #[test]
+    fn a_burst_still_disconnects() {
+        let now = Instant::now();
+        let mut s = server(4, 16);
+        let id = join(&mut s, now);
+        let max = SessionLimits::default().max_violations;
+        for i in 0..=max {
+            s.receive(
+                id,
+                Channel::Stream,
+                GARBAGE,
+                now + Duration::from_millis(u64::from(i)),
+            );
+        }
+        assert_eq!(
+            s.session(id).unwrap().pending_disconnect,
+            Some(DisconnectReason::TooManyViolations)
+        );
+    }
+
+    #[test]
+    fn slow_steady_abuse_still_disconnects() {
+        // Two violations per decay interval outpace the decay of one.
+        let start = Instant::now();
+        let mut s = server(4, 16);
+        let id = join(&mut s, start);
+        let decay = SessionLimits::default().violation_decay;
+        let mut disconnected_at = None;
+        for i in 0..40u32 {
+            let at = start + decay / 2 * i;
+            s.receive(id, Channel::Stream, GARBAGE, at);
+            if s.session(id).unwrap().pending_disconnect.is_some() {
+                disconnected_at = Some(i);
+                break;
+            }
+        }
+        assert!(
+            disconnected_at.is_some(),
+            "net +1 per interval reaches the limit"
+        );
     }
 }

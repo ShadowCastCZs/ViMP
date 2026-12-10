@@ -800,17 +800,25 @@ fn client_streams_inputs_over_quic() {
             conn.raw.send_input(&input).unwrap();
             tokio::time::sleep(Duration::from_millis(33)).await;
         }
+        // Older snapshots wait in the receive buffer; read until the newest
+        // input shows up (or give up after ~3 s of snapshots).
         let mut rejected = 0;
-        let got = conn.raw.recv_snapshot(&mut rejected).await.is_ok();
+        let mut newest = None;
+        for _ in 0..90 {
+            let (snap, _) = conn.raw.recv_snapshot(&mut rejected).await.unwrap();
+            newest = newest.max(snap.last_processed_input);
+            if newest == Some(59) {
+                break;
+            }
+        }
         conn.raw.close().await;
-        got
+        newest
     });
     drop(rt);
     let state = server.shutdown().unwrap();
-    assert!(snapshot_after, "session survived the input stream");
     assert_eq!(state.rejections(), 0);
-    // Krok 2 only queues inputs (the tick applies them from krok 3), so the
-    // bounded queue keeps the newest and drops the rest.
-    let kept = u64::try_from(SessionLimits::default().max_pending_inputs).unwrap();
-    assert!(state.input_overflows() <= 60 - kept);
+    // One input per tick at the tick rate: the queue absorbs jitter and the
+    // last input is applied.
+    assert_eq!(state.input_overflows(), 0);
+    assert_eq!(snapshot_after, Some(59));
 }

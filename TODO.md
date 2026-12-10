@@ -7,7 +7,8 @@
 - [ ] Hodiny klienta a serveru: klient tikající rychleji než server přeplní frontu vstupů (8) a ztratí vstupy → korekce. Na jednom stroji se neprojevilo; řešit odhadem serverového ticku / jemným zrychlením klienta (M7, skutečná síť)
 - [ ] Vyhlazení korekce (0,7/tick, skok ≥ 2 m) a redundance 4 vstupů jsou 🧪 – ověřit vizuálně v klientovi hry a při burst ztrátách (M7)
 - [ ] M7: zátěžový test přes skutečnou síť (úzké hrdlo, burst ztráty, Linux server) – co spike neověřil
-- [ ] M5 = Úloha 4 (delty, byte budget); 1024 hráčů v hustém rozmístění = tick 20–22 ms (> 16 ms cíl p99): kódování snapshotu pro každou session zvlášť, varinty v postcardu ~18 ns/entita → omezit entity na tick byte budgetem, případně vlastní enkodér
+- [ ] Úloha 4, krok 4 (byte budget): 1024 hráčů v hustém rozmístění = tick 30+ ms (> 16 ms cíl p99): kódování pro každou session zvlášť (varinty ~18 ns/entita) a delta (třídění + rozdíl 768 entit, +4 ms) → omezit entity na tick, případně vlastní enkodér
+- [ ] Delta: rozpočet historie 32 ticků / 4096 entit na session 🧪 – při 768 viditelných zbude 5 ticků (RTT > 166 ms = plné snapshoty); ověřit v M7. Při 20 % ztrátě v bodě zastavení interpolace 21–25 % (vícečásťové ticky) → byte budget
 - [ ] Profil `perf` + `dev-insecure` není release, ale binárka s test tokenem nesmí na veřejný server (SECURITY §3)
 - [ ] Rate limit nových spojení podle IP a ochrana proti opakovanému handshaku (SECURITY §8, P1); lifecycle události se v ticku zpracují bez stropu
 - [ ] Regresní test timeoutu zápisu (klient nečte stream) – snapshoty jdou datagramy, stream nese jen `Welcome`/`Disconnect`, zatím nejde vyvolat

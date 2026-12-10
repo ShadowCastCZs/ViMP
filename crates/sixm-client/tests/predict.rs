@@ -337,10 +337,13 @@ fn reconciles_only_from_the_exact_own_entity() {
         server_tick: tick,
         part: 0,
         part_count: 1,
+        base_tick: None,
         last_processed_input: Some(0),
         origin: [0; 3],
         own,
         entities: BoundedVec::default(),
+        moved: BoundedVec::default(),
+        removed: BoundedVec::default(),
     };
     // No own entity, or one of an old generation: not used.
     assert_eq!(c.reconcile_snapshot(&snap(1, None), own), None);

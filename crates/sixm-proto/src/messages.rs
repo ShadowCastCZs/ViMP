@@ -248,6 +248,18 @@ impl QuantEntity {
     pub const MAX_ENCODED: usize = 5 + 5 + 3 * 5;
 }
 
+/// Reference to an entity that left the receiver's view (delta snapshots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityRef {
+    pub entity_index: u32,
+    pub entity_generation: u32,
+}
+
+impl EntityRef {
+    /// u32 (5) + u32 (5).
+    pub const MAX_ENCODED: usize = 5 + 5;
+}
+
 /// Server → client, unreliable datagram: authoritative state at one tick.
 ///
 /// A tick's snapshot may be split into `part_count` datagrams so each stays
@@ -255,13 +267,23 @@ impl QuantEntity {
 ///
 /// The receiver's own entity travels exactly (`own`, in part 0) because the
 /// client reconciles its prediction from it bit for bit; all other entities
-/// are quantized relative to `origin` (protocol v6). Full state for now;
-/// deltas against acks follow (Úloha 4, krok 3).
+/// are quantized (protocol v6).
+///
+/// Delta snapshots (protocol v7): with `base_tick` set, the other entities
+/// are relative to the state of that tick, which the client acknowledged as
+/// complete: `entities` are new ones (offset from `origin`), `moved` changed
+/// ones (offset from their base position), `removed` left the view, and
+/// anything else is unchanged. Only all parts together give the state.
+/// Without `base_tick` the snapshot is full: `entities` is the whole view and
+/// `moved`/`removed` are empty.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub server_tick: u64,
     pub part: u8,
     pub part_count: u8,
+    /// Tick the other entities are relative to; `None` = full state. At most
+    /// [`Snapshot::MAX_BASE_AGE`] ticks before `server_tick`.
+    pub base_tick: Option<u64>,
     /// Newest [`PlayerInput`] sequence number the server has applied for the
     /// receiving session (in every part, since any part may be lost); the
     /// client reconciles its prediction from here. `None` before the first.
@@ -270,41 +292,54 @@ pub struct Snapshot {
     pub origin: [i32; 3],
     /// The receiver's own entity, exact; only in part 0.
     pub own: Option<EntityState>,
+    /// Entities with a position relative to `origin`: all of them in a full
+    /// snapshot, the ones not in the base in a delta.
     pub entities: BoundedVec<QuantEntity, { Snapshot::MAX_ENTITIES }>,
+    /// Delta only: entities of the base at a new position; `offset` is
+    /// relative to their position in the base.
+    pub moved: BoundedVec<QuantEntity, { Snapshot::MAX_ENTITIES }>,
+    /// Delta only: entities of the base no longer in the view.
+    pub removed: BoundedVec<EntityRef, { Snapshot::MAX_ENTITIES }>,
 }
 
 impl Snapshot {
-    /// Upper bound of entities per datagram (allocation bound); the real
-    /// number is limited by the datagram size. 🧪
+    /// Upper bound of entries per list and datagram (allocation bound); the
+    /// real number is limited by the datagram size. 🧪
     pub const MAX_ENTITIES: usize = 128;
     /// Datagrams per tick. 🧪
     pub const MAX_PARTS: u8 = 32;
+    /// Oldest base a delta may refer to, in ticks before `server_tick`
+    /// (≈ 1 s at 30 Hz). Clients keep at least this many ticks. 🧪
+    pub const MAX_BASE_AGE: u64 = 32;
+    /// Largest absolute `moved` offset: between two in-range positions.
+    pub const MAX_MOVE: i32 = 2 * MAX_QUANT;
     /// Whatever fits one datagram; every field is bounded on its own.
     pub const MAX_PAYLOAD: usize = crate::frame::MAX_DATAGRAM_FRAME - crate::frame::TYPE_BYTE;
-    /// Fixed part of the encoding: u64 (10) + u8 (1) + u8 (1) + Option<u32>
-    /// (6) + origin 3 × i32 (15) + Option<EntityState> (1 + 22) + length (2).
-    pub const MAX_HEADER: usize = 10 + 1 + 1 + 6 + 15 + 1 + EntityState::MAX_ENCODED + 2;
+    /// Fixed part of the encoding: u64 (10) + u8 (1) + u8 (1) + Option<u64>
+    /// (11) + Option<u32> (6) + origin 3 × i32 (15) + Option<EntityState>
+    /// (1 + 22) + 3 list lengths (2 each).
+    pub const MAX_HEADER: usize = 10 + 1 + 1 + 11 + 6 + 15 + 1 + EntityState::MAX_ENCODED + 3 * 2;
 
-    /// Absolute quantized position of an entity; `None` if out of range.
-    /// Integer only (cheap enough for validation of every entity).
+    /// Absolute quantized position of an entity in `entities`; `None` if out
+    /// of range. Integer only (cheap enough for validation of every entity).
     pub fn quantized_of(&self, e: &QuantEntity) -> Option<[i32; 3]> {
-        let [ox, oy, oz] = self.origin;
-        let [dx, dy, dz] = e.offset;
-        let abs = |o: i32, d: i32| {
-            let q = o.checked_add(d)?;
-            (q.checked_abs()? <= MAX_QUANT).then_some(q)
-        };
-        Some([abs(ox, dx)?, abs(oy, dy)?, abs(oz, dz)?])
+        apply_offset(self.origin, e.offset)
     }
 
-    /// Absolute position of a quantized entity; `None` if out of range.
+    /// Absolute position of an entity in `entities`; `None` if out of range.
     pub fn position_of(&self, e: &QuantEntity) -> Option<[f32; 3]> {
         self.quantized_of(e).map(|q| q.map(dequantize))
     }
 
-    /// Every entity of this part with its position: `own` first (exact),
-    /// then the quantized ones. Invalid entries never decode (see
-    /// `validate`), so nothing is skipped silently.
+    /// Whether the other entities are relative to a base tick.
+    pub fn is_delta(&self) -> bool {
+        self.base_tick.is_some()
+    }
+
+    /// `own` (exact) followed by `entities` with their absolute positions:
+    /// in a full snapshot that is the part's whole content, in a delta only
+    /// the new entities (`moved` needs the base). Invalid entries never
+    /// decode (see `validate`), so nothing is skipped silently.
     pub fn states(&self) -> impl Iterator<Item = EntityState> + '_ {
         self.own
             .into_iter()
@@ -318,6 +353,18 @@ impl Snapshot {
     }
 }
 
+/// `base + offset` per axis, `None` on overflow or outside ±[`MAX_QUANT`].
+/// The one rule for resolving quantized positions (origin- or base-relative).
+pub fn apply_offset(base: [i32; 3], offset: [i32; 3]) -> Option<[i32; 3]> {
+    let [bx, by, bz] = base;
+    let [dx, dy, dz] = offset;
+    let abs = |b: i32, d: i32| {
+        let q = b.checked_add(d)?;
+        (q.checked_abs()? <= MAX_QUANT).then_some(q)
+    };
+    Some([abs(bx, dx)?, abs(by, dy)?, abs(bz, dz)?])
+}
+
 impl Message for Snapshot {
     const TYPE: MessageType = MessageType::Snapshot;
 
@@ -327,6 +374,19 @@ impl Message for Snapshot {
         }
         if self.part >= self.part_count {
             return Err(ProtoError::InvalidField("part"));
+        }
+        match self.base_tick {
+            Some(base) => {
+                let age = self.server_tick.checked_sub(base);
+                if !age.is_some_and(|a| (1..=Self::MAX_BASE_AGE).contains(&a)) {
+                    return Err(ProtoError::InvalidField("base_tick"));
+                }
+            }
+            None => {
+                if !self.moved.is_empty() || !self.removed.is_empty() {
+                    return Err(ProtoError::InvalidField("base_tick"));
+                }
+            }
         }
         if self.own.is_some() && self.part != 0 {
             return Err(ProtoError::InvalidField("own"));
@@ -344,6 +404,15 @@ impl Message for Snapshot {
         for e in self.entities.as_slice() {
             if self.quantized_of(e).is_none() {
                 return Err(ProtoError::InvalidField("offset"));
+            }
+        }
+        // The base position is unknown here; the client checks the result.
+        for e in self.moved.as_slice() {
+            if e.offset
+                .iter()
+                .any(|d| d.checked_abs().is_none_or(|a| a > Self::MAX_MOVE))
+            {
+                return Err(ProtoError::InvalidField("moved"));
             }
         }
         Ok(())

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use sixm_movement::{MoveParams, MoveState, step};
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME};
 use sixm_proto::{
-    BoundedVec, Channel, Disconnect, EntityState, MAX_COORD, Message, PROTOCOL_VERSION,
+    BoundedVec, Channel, Disconnect, EntityRef, EntityState, MAX_COORD, Message, PROTOCOL_VERSION,
     QuantEntity, Snapshot, Welcome, encode_frame, quantize,
 };
 
@@ -19,7 +19,10 @@ use crate::aoi::SpatialGrid;
 use crate::config::ServerConfig;
 use crate::entity::{EntityId, EntityRegistry};
 use crate::metrics::{LatencySummary, LatencyWindow};
-use crate::session::{Command, DisconnectReason, Session, SessionId, SessionLimits, SessionState};
+use crate::session::{
+    Command, DisconnectReason, SentEntity, SentView, Session, SessionId, SessionLimits,
+    SessionState,
+};
 use crate::validation::{Rejection, validate};
 
 /// Upper bound on live entities. 🧪
@@ -83,6 +86,8 @@ pub struct Server {
     rejections: u64,
     outgoing: Vec<Outbound>,
     snapshot_truncations: u64,
+    /// Snapshots sent as a delta against an acked base (protocol v7).
+    delta_snapshots: u64,
     datagram_drops: u64,
     /// Inputs dropped because a client sent faster than the tick.
     input_overflows: u64,
@@ -112,6 +117,7 @@ impl Server {
             rejections: 0,
             outgoing: Vec::new(),
             snapshot_truncations: 0,
+            delta_snapshots: 0,
             datagram_drops: 0,
             input_overflows: 0,
             move_params,
@@ -342,6 +348,7 @@ impl Server {
         let radius = self.cfg.aoi_radius_m;
         let grid = SpatialGrid::build(all.iter().map(|s| s.position), radius);
         let mut candidates = Vec::new();
+        let mut spare: Vec<SentEntity> = Vec::new();
         for (session, own) in receivers {
             let Some(center) = self.world.get(own).map(|e| e.position) else {
                 continue;
@@ -351,11 +358,6 @@ impl Server {
                 select_visible(&all, candidates.iter().copied(), center, own, radius);
             if truncated {
                 self.snapshot_truncations = self.snapshot_truncations.saturating_add(1);
-            }
-            let mut last_input = None;
-            if let Some(s) = self.sessions.get_mut(&session) {
-                s.last_sent_tick = Some(self.tick);
-                last_input = s.last_processed_input;
             }
             let is_own = |i: &usize| {
                 all.get(*i).is_some_and(|s| {
@@ -369,12 +371,49 @@ impl Server {
             let Some(origin) = quantize_point(center) else {
                 continue;
             };
-            let quantized = others.iter().filter_map(|i| {
+            let mut current = std::mem::take(&mut spare);
+            current.clear();
+            current.extend(others.iter().filter_map(|i| {
                 let s = all.get(*i)?;
                 let q = (*all_q.get(*i)?)?;
-                Some((s.entity_index, s.entity_generation, q))
+                Some(SentEntity {
+                    key: SentEntity::key_of(s.entity_index, s.entity_generation),
+                    q,
+                })
+            }));
+            current.sort_unstable_by_key(|e| e.key);
+            let Some(s) = self.sessions.get_mut(&session) else {
+                continue;
+            };
+            s.last_sent_tick = Some(self.tick);
+            let header = SnapshotHeader {
+                tick: self.tick,
+                last_processed_input: s.last_processed_input,
+                origin,
+                own: own_state,
+            };
+            let tick = self.tick;
+            let base = s.delta_base().filter(|b| {
+                tick.checked_sub(b.tick)
+                    .is_some_and(|age| (1..=Snapshot::MAX_BASE_AGE).contains(&age))
             });
-            for frame in encode_snapshot(self.tick, last_input, origin, own_state, quantized) {
+            let (frames, exact) = encode_snapshot(&header, &current, base);
+            if base.is_some() {
+                self.delta_snapshots = self.delta_snapshots.saturating_add(1);
+            }
+            if exact {
+                spare = s
+                    .record_sent(SentView {
+                        tick,
+                        others: current,
+                    })
+                    .unwrap_or_default();
+            } else {
+                // The client may hold something else than `current`.
+                s.clear_sent();
+                spare = current;
+            }
+            for frame in frames {
                 self.outgoing.push(Outbound {
                     session,
                     channel: Channel::Datagram,
@@ -496,6 +535,11 @@ impl Server {
         self.snapshot_truncations
     }
 
+    /// Session snapshots sent as deltas (the rest were full).
+    pub fn delta_snapshots(&self) -> u64 {
+        self.delta_snapshots
+    }
+
     pub fn tick_count(&self) -> u64 {
         self.tick
     }
@@ -602,73 +646,196 @@ fn distance_sq(a: [f32; 3], b: [f32; 3]) -> f64 {
         .sum()
 }
 
-/// Splits one session's snapshot into datagram-sized parts (at least one,
-/// so an empty view still advances the client's clock). The own entity
-/// travels exactly in part 0; the others (index, generation, absolute
-/// quantized position) go relative to `origin`, packed by their real
-/// encoded size.
-fn encode_snapshot(
+/// Per-session fields of every snapshot part.
+#[derive(Debug, Clone, Copy)]
+struct SnapshotHeader {
     tick: u64,
     last_processed_input: Option<u32>,
     origin: [i32; 3],
     own: Option<EntityState>,
-    others: impl Iterator<Item = (u32, u32, [i32; 3])>,
-) -> Vec<Vec<u8>> {
+}
+
+/// One change of the view against the base (protocol v7).
+enum Change {
+    /// Not in the base (or no base): offset from `origin`.
+    Added(QuantEntity),
+    /// In the base at another position: offset from the base position.
+    Moved(QuantEntity),
+    Removed(EntityRef),
+}
+
+impl Change {
+    fn size(&self) -> usize {
+        match self {
+            Self::Added(e) | Self::Moved(e) => quant_entity_size(e),
+            Self::Removed(r) => {
+                varint_len(u64::from(r.entity_index)) + varint_len(u64::from(r.entity_generation))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Part {
+    entities: Vec<QuantEntity>,
+    moved: Vec<QuantEntity>,
+    removed: Vec<EntityRef>,
+}
+
+impl Part {
+    /// Whether the list `change` goes to has room for one more entry.
+    fn has_room(&self, change: &Change) -> bool {
+        let len = match change {
+            Change::Added(_) => self.entities.len(),
+            Change::Moved(_) => self.moved.len(),
+            Change::Removed(_) => self.removed.len(),
+        };
+        len < Snapshot::MAX_ENTITIES
+    }
+
+    fn push(&mut self, change: Change) {
+        match change {
+            Change::Added(e) => self.entities.push(e),
+            Change::Moved(e) => self.moved.push(e),
+            Change::Removed(r) => self.removed.push(r),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entities.is_empty() && self.moved.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Changes of `current` against `base` (both sorted by key); without a base
+/// every entity is `Added`. Returns `false` if an offset did not fit (only
+/// possible on a bug: all positions are within ±`MAX_QUANT`).
+fn diff_views(
+    current: &[SentEntity],
+    base: Option<&SentView>,
+    origin: [i32; 3],
+    mut emit: impl FnMut(Change),
+) -> bool {
+    let quant = |e: &SentEntity, from: [i32; 3]| {
+        let [Some(dx), Some(dy), Some(dz)] = [
+            e.q[0].checked_sub(from[0]),
+            e.q[1].checked_sub(from[1]),
+            e.q[2].checked_sub(from[2]),
+        ] else {
+            return None;
+        };
+        Some(QuantEntity {
+            entity_index: e.index(),
+            entity_generation: e.generation(),
+            offset: [dx, dy, dz],
+        })
+    };
+    let removed = |e: &SentEntity| {
+        Change::Removed(EntityRef {
+            entity_index: e.index(),
+            entity_generation: e.generation(),
+        })
+    };
+    let base = base.map_or(&[][..], |b| b.others.as_slice());
+    let (mut cur, mut old) = (current.iter().peekable(), base.iter().peekable());
+    let mut exact = true;
+    loop {
+        let change = match (cur.peek(), old.peek()) {
+            (Some(c), Some(b)) if c.key == b.key => {
+                let (c, b) = (*c, *b);
+                cur.next();
+                old.next();
+                if c.q == b.q {
+                    continue;
+                }
+                quant(c, b.q).map(Change::Moved)
+            }
+            (Some(c), Some(b)) if c.key > b.key => {
+                let b = *b;
+                old.next();
+                Some(removed(b))
+            }
+            (Some(c), _) => {
+                let c = *c;
+                cur.next();
+                quant(c, origin).map(Change::Added)
+            }
+            (None, Some(b)) => {
+                let b = *b;
+                old.next();
+                Some(removed(b))
+            }
+            (None, None) => break,
+        };
+        match change {
+            Some(change) => emit(change),
+            None => exact = false,
+        }
+    }
+    exact
+}
+
+/// Splits one session's snapshot into datagram-sized parts (at least one,
+/// so an empty view still advances the client's clock). The own entity
+/// travels exactly in part 0; the others go as changes against `base` (a
+/// delta) or, without one, all relative to `origin` (full), packed by their
+/// real encoded size. Returns the frames and whether they carry exactly
+/// `current` (otherwise it must not become a delta base).
+fn encode_snapshot(
+    header: &SnapshotHeader,
+    current: &[SentEntity],
+    base: Option<&SentView>,
+) -> (Vec<Vec<u8>>, bool) {
     // Pack greedily by encoded size.
     let budget = Snapshot::MAX_PAYLOAD.saturating_sub(Snapshot::MAX_HEADER);
-    let mut parts: Vec<Vec<QuantEntity>> = vec![Vec::new()];
+    let mut parts: Vec<Part> = vec![Part::default()];
     let mut used = 0usize;
-    for (entity_index, entity_generation, q) in others {
-        let offset = [
-            q[0].checked_sub(origin[0]),
-            q[1].checked_sub(origin[1]),
-            q[2].checked_sub(origin[2]),
-        ];
-        let [Some(dx), Some(dy), Some(dz)] = offset else {
-            continue;
-        };
-        let e = QuantEntity {
-            entity_index,
-            entity_generation,
-            offset: [dx, dy, dz],
-        };
-        let size = quant_entity_size(&e);
-        let full = parts.last().is_none_or(|p| {
-            p.len() >= Snapshot::MAX_ENTITIES || used.saturating_add(size) > budget
-        });
+    let mut exact = diff_views(current, base, header.origin, |change| {
+        let size = change.size();
+        let full = parts
+            .last()
+            .is_none_or(|p| !p.has_room(&change) || used.saturating_add(size) > budget);
         if full {
-            parts.push(Vec::new());
+            parts.push(Part::default());
             used = 0;
         }
         if let Some(part) = parts.last_mut() {
-            part.push(e);
+            part.push(change);
             used = used.saturating_add(size);
         }
-    }
-    // The first part may be empty only when there are no others at all.
-    if parts.len() > 1 && parts.first().is_some_and(Vec::is_empty) {
+    });
+    // The first part may be empty only when there are no changes at all.
+    if parts.len() > 1 && parts.first().is_some_and(Part::is_empty) {
         parts.remove(0);
     }
     if parts.len() > usize::from(Snapshot::MAX_PARTS) {
         // Unreachable with MAX_VISIBLE worst-case entities; drop the rest.
         parts.truncate(usize::from(Snapshot::MAX_PARTS));
+        exact = false;
     }
     let Ok(part_count) = u8::try_from(parts.len()) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut frames = Vec::with_capacity(parts.len());
-    for (part, entities) in (0u8..).zip(parts) {
-        let Ok(entities) = BoundedVec::try_from(entities) else {
+    for (part, content) in (0u8..).zip(parts) {
+        let (Ok(entities), Ok(moved), Ok(removed)) = (
+            BoundedVec::try_from(content.entities),
+            BoundedVec::try_from(content.moved),
+            BoundedVec::try_from(content.removed),
+        ) else {
+            exact = false;
             continue;
         };
         let msg = Snapshot {
-            server_tick: tick,
+            server_tick: header.tick,
             part,
             part_count,
-            last_processed_input,
-            origin,
-            own: if part == 0 { own } else { None },
+            base_tick: base.map(|b| b.tick),
+            last_processed_input: header.last_processed_input,
+            origin: header.origin,
+            own: if part == 0 { header.own } else { None },
             entities,
+            moved,
+            removed,
         };
         let mut buf = vec![0u8; MAX_DATAGRAM_FRAME];
         match encode_frame(&msg, &mut buf) {
@@ -676,10 +843,13 @@ fn encode_snapshot(
                 buf.truncate(len);
                 frames.push(buf);
             }
-            Err(err) => tracing::error!(%err, "failed to encode snapshot"),
+            Err(err) => {
+                exact = false;
+                tracing::error!(%err, "failed to encode snapshot");
+            }
         }
     }
-    frames
+    (frames, exact)
 }
 
 fn quantize_point(p: [f32; 3]) -> Option<[i32; 3]> {
@@ -687,13 +857,14 @@ fn quantize_point(p: [f32; 3]) -> Option<[i32; 3]> {
     Some([quantize(x)?, quantize(y)?, quantize(z)?])
 }
 
+/// Postcard varint length: 1 byte per started 7 bits (at least one).
+fn varint_len(v: u64) -> usize {
+    let bits = 64u32.saturating_sub(v.leading_zeros()).max(1);
+    bits.div_ceil(7) as usize
+}
+
 /// Exact postcard size of a `QuantEntity` (varints; zigzag for offsets).
 fn quant_entity_size(e: &QuantEntity) -> usize {
-    /// 1 byte per started 7 bits (at least one).
-    fn varint_len(v: u64) -> usize {
-        let bits = 64u32.saturating_sub(v.leading_zeros()).max(1);
-        bits.div_ceil(7) as usize
-    }
     let zigzag = |v: i32| u64::from((v.cast_unsigned() << 1) ^ (v >> 31).cast_unsigned());
     varint_len(u64::from(e.entity_index))
         + varint_len(u64::from(e.entity_generation))
@@ -751,6 +922,7 @@ fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sixm_proto::dequantize;
 
     fn xorshift(state: &mut u64) -> u64 {
         *state ^= *state << 13;
@@ -809,31 +981,41 @@ mod tests {
         }
     }
 
-    /// Parts never exceed the datagram, stay within MAX_PARTS for the
-    /// largest view, and carry every entity once with the own entity exact.
-    #[test]
-    fn snapshot_parts_carry_everything_within_limits() {
+    /// A sorted view of `states` as the server records it.
+    fn view(states: &[EntityState]) -> Vec<SentEntity> {
+        let mut v: Vec<SentEntity> = states
+            .iter()
+            .map(|s| SentEntity {
+                key: SentEntity::key_of(s.entity_index, s.entity_generation),
+                q: quantize_point(s.position).unwrap(),
+            })
+            .collect();
+        v.sort_unstable_by_key(|e| e.key);
+        v
+    }
+
+    fn header(tick: u64, own: &EntityState) -> SnapshotHeader {
+        SnapshotHeader {
+            tick,
+            last_processed_input: Some(5),
+            origin: quantize_point(own.position).unwrap(),
+            own: Some(*own),
+        }
+    }
+
+    /// Decodes and checks the part structure every snapshot must have.
+    fn decode_parts(frames: &[Vec<u8>]) -> Vec<Snapshot> {
         use sixm_proto::{Channel, Direction, decode_frame};
-        for (n, spread) in [(0u32, 0.0f32), (1, 10.0), (300, 300.0), (767, 2_000_000.0)] {
-            let all = world(n + 1, spread, 9);
-            let (own, others) = all.split_first().unwrap();
-            let origin = quantize_point(own.position).unwrap();
-            let quantized = others.iter().map(|s| {
-                (
-                    s.entity_index,
-                    s.entity_generation,
-                    quantize_point(s.position).unwrap(),
-                )
-            });
-            let frames = encode_snapshot(42, Some(5), origin, Some(*own), quantized);
-            assert!(!frames.is_empty());
-            assert!(
-                frames.len() <= usize::from(Snapshot::MAX_PARTS),
-                "{}",
-                frames.len()
-            );
-            let mut seen = Vec::new();
-            for (i, f) in frames.iter().enumerate() {
+        assert!(!frames.is_empty());
+        assert!(
+            frames.len() <= usize::from(Snapshot::MAX_PARTS),
+            "{}",
+            frames.len()
+        );
+        frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
                 assert!(f.len() <= MAX_DATAGRAM_FRAME);
                 let snap = decode_frame(f, Channel::Datagram, Direction::ServerToClient)
                     .unwrap()
@@ -842,11 +1024,33 @@ mod tests {
                 assert_eq!(usize::from(snap.part), i);
                 assert_eq!(usize::from(snap.part_count), frames.len());
                 assert_eq!(snap.own.is_some(), i == 0);
+                snap
+            })
+            .collect()
+    }
+
+    /// Parts never exceed the datagram, stay within MAX_PARTS for the
+    /// largest view, and carry every entity once with the own entity exact.
+    #[test]
+    fn snapshot_parts_carry_everything_within_limits() {
+        for (n, spread) in [(0u32, 0.0f32), (1, 10.0), (300, 300.0), (767, 2_000_000.0)] {
+            let all = world(n + 1, spread, 9);
+            let (own, others) = all.split_first().unwrap();
+            let current = view(others);
+            let (frames, exact) = encode_snapshot(&header(42, own), &current, None);
+            assert!(exact);
+            let mut seen = Vec::new();
+            for snap in decode_parts(&frames) {
+                assert_eq!(snap.base_tick, None);
                 seen.extend(snap.states());
             }
             assert_eq!(seen.first(), Some(own), "own entity exact and first");
             assert_eq!(seen.len(), all.len());
-            for (got, want) in seen.iter().skip(1).zip(others) {
+            let mut rest: Vec<_> = seen.iter().skip(1).copied().collect();
+            rest.sort_unstable_by_key(|s| (s.entity_index, s.entity_generation));
+            let mut want = others.to_vec();
+            want.sort_unstable_by_key(|s| (s.entity_index, s.entity_generation));
+            for (got, want) in rest.iter().zip(&want) {
                 assert_eq!(got.entity_index, want.entity_index);
                 for (g, w) in got.position.iter().zip(want.position) {
                     // Half a quantization step, plus f32 rounding far out.
@@ -854,6 +1058,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Worst deltas still fit: the whole largest view replaced (every base
+    /// entity removed, as many new ones far away) or moved across the map.
+    #[test]
+    fn delta_parts_stay_within_limits_in_the_worst_case() {
+        let n = u32::try_from(MAX_VISIBLE).unwrap() - 1;
+        let all = world(n + 1, 2_000_000.0, 3);
+        let (own, others) = all.split_first().unwrap();
+        let base = SentView {
+            tick: 10,
+            others: view(others),
+        };
+        let replaced: Vec<EntityState> = world(n + 1, 2_000_000.0, 4)
+            .iter()
+            .skip(1)
+            .map(|s| EntityState {
+                entity_generation: 9,
+                ..*s
+            })
+            .collect();
+        let moved: Vec<EntityState> = others
+            .iter()
+            .map(|s| EntityState {
+                position: s.position.map(|c| -c),
+                ..*s
+            })
+            .collect();
+        for current in [view(&replaced), view(&moved)] {
+            let (frames, exact) = encode_snapshot(&header(42, own), &current, Some(&base));
+            assert!(exact);
+            let parts = decode_parts(&frames);
+            assert!(parts.iter().all(|p| p.base_tick == Some(10)));
+        }
+    }
+
+    /// The client rebuilds exactly the server's view from base + delta:
+    /// unchanged entities are omitted, moved/new/removed ones applied.
+    #[test]
+    fn client_rebuilds_delta_exactly() {
+        use sixm_client::interp::SnapshotBuffer;
+        let all = world(401, 300.0, 5);
+        let (own, others) = all.split_first().unwrap();
+        let base_view = view(others);
+        let mut client = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
+        let (frames, _) = encode_snapshot(&header(41, own), &base_view, None);
+        for snap in decode_parts(&frames) {
+            client.insert(&snap);
+        }
+        assert!(client.is_complete(41));
+
+        // 100 gone, 100 moved, 100 unchanged, 100 kept but slot reused
+        // (new generation), plus 50 new.
+        let mut next: Vec<EntityState> = Vec::new();
+        for (i, s) in others.iter().enumerate() {
+            match i / 100 {
+                0 => {}
+                1 => next.push(EntityState {
+                    position: [s.position[0] + 0.17, s.position[1] - 3.0, s.position[2]],
+                    ..*s
+                }),
+                2 => next.push(*s),
+                _ => next.push(EntityState {
+                    entity_generation: s.entity_generation + 1,
+                    ..*s
+                }),
+            }
+        }
+        next.extend(world(51, 300.0, 6).iter().skip(1).map(|s| EntityState {
+            entity_index: s.entity_index + 10_000,
+            ..*s
+        }));
+        let current = view(&next);
+        let base = SentView {
+            tick: 41,
+            others: base_view.clone(),
+        };
+        let (frames, exact) = encode_snapshot(&header(42, own), &current, Some(&base));
+        assert!(exact);
+        let parts = decode_parts(&frames);
+        let moved: usize = parts.iter().map(|p| p.moved.len()).sum();
+        let removed: usize = parts.iter().map(|p| p.removed.len()).sum();
+        let added: usize = parts.iter().map(|p| p.entities.len()).sum();
+        assert_eq!((moved, removed, added), (100, 200, 150));
+        // Delivered out of order.
+        for snap in parts.iter().rev() {
+            client.insert(snap);
+        }
+        assert!(client.is_complete(42));
+        let got = client.sample(42.0);
+        let mut want: BTreeMap<(u32, u32), [f32; 3]> = current
+            .iter()
+            .map(|e| ((e.index(), e.generation()), e.q.map(dequantize)))
+            .collect();
+        want.insert((own.entity_index, own.entity_generation), own.position);
+        assert_eq!(got, want);
+        assert_eq!(client.ack().map(|a| a.last_tick), Some(42));
     }
 
     /// The grid must give the same view as the full scan: same entities,

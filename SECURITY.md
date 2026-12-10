@@ -1,6 +1,6 @@
 # SECURITY.md – 6M (Security First)
 
-**Verze:** 0.5 · **Datum:** 10. 12. 2026
+**Verze:** 0.6 · **Datum:** 10. 12. 2026
 
 Bezpečnost je součástí jádra od prvního dne. Žádná ochrana nezaručí stoprocentní bezpečnost. Cílem je omezit cheatování, zneužití chyb, podvrhování dat a útoky na server a stabilitu ostatních hráčů.
 
@@ -54,13 +54,14 @@ Testy k ochranám jsou v [`docs/security-tests.md`](docs/security-tests.md).
 | H7 | Replay a úprava paketů | TLS 1.3 (AEAD), bez 0-RTT, čísla paketů QUIC | test token je statický sdílený klíč: kdo ho zná, připojí se → jen `dev-insecure`, nahradí M8 |
 | H8 | Podvržený server, odposlech | klient důvěřuje jen jednomu připnutému certifikátu, ALPN | ruční distribuce dev certifikátu, bez rotace → před veřejným testem (P1) |
 | H9 | Obejití autentizace | release build zná jen `DenyAll`; `dev-insecure` v release = chyba kompilace; token 16–64 tisknutelných znaků, porovnání bez předčasného konce | binárka profilu `perf` s `dev-insecure` nesmí na veřejný server → TODO; reálná identita M8 |
-| H10 | Klient podvrhuje stav nebo výsledky (teleport, rychlost) | klient posílá jen vstupy, ne pozice; každý vstup se použije nejvýš jednou a v pořadí, server spotřebuje max. jeden za tick, přebytek ve frontě (8) vytlačí nejstarší → rychlejší odesílání nedává rychlejší pohyb; `SnapshotAck` jen na odeslaný tick | delty podle acku (M5): ack nesmí ovlivnit cizí session |
+| H10 | Klient podvrhuje stav nebo výsledky (teleport, rychlost) | klient posílá jen vstupy, ne pozice; každý vstup se použije nejvýš jednou a v pořadí, server spotřebuje max. jeden za tick, přebytek ve frontě (8) vytlačí nejstarší → rychlejší odesílání nedává rychlejší pohyb; `SnapshotAck` jen na odeslaný tick | delty (v7): ack jen vybírá z historie pohledů vlastní session, nic nealokuje a cizí session neovlivní; lživý ack poškodí jen vlastní obraz klienta (test `deltas_follow_acks_and_fall_back_to_full`) |
 | H11 | Čtení skrytých dat (ESP) | snapshot pro každou session zvlášť, jen entity v AOI 150 m | uvnitř poloměru se posílá vše, bez zákrytu → M5+ |
 | H12 | Pomalý nebo nečtoucí klient zdrží server | omezené výstupní fronty, zahazování snapshotů, timeout zápisu 5 s | regresní test timeoutu zápisu chybí → TODO |
 | H13 | Vyhladovění ticku | stropy událostí a příkazů na tick | lifecycle události (připojení/odpojení) bez stropu na tick, ale omezené počtem spojení; `connect` O(n) → TODO |
 | H14 | Únik tajemství | `Debug` bez tokenu a klíče, tajemství jen ze souboru/env | log každého odmítnutí na úrovni `debug` není omezený (zahlcení logu) → TODO, §13 P1 |
 | H15 | Zranitelná závislost | `cargo deny` + `cargo audit` v CI (i pro `fuzz/Cargo.lock`), zamčené verze | `ring` je v rustls označen za zastaralý → rozhodnutí v ROADMAP |
 | H16 | Trest nevinných porušení | ztráta a přeházení datagramů se netrestá; porušení jen za chyby, které poctivý klient nedělá; skóre porušení klesá o 1 každých 10 s, takže občasné chyby se odpustí, ale záplava i vytrvalé zneužívání (2 za interval) odpojí | váhy podle závažnosti a ukládání důkazů (§6) až s herními událostmi |
+| H17 | Vyčerpání paměti stavem pro delty (klient nikdy nepotvrdí) nebo zlomyslný server zahltí klienta | server: historie pohledů na session max. 32 ticků a 4096 entit 🧪 (~100 kB), starší než ack se zahodí; klient: delta jen nad kompletní bází, rozpor = tick se zahodí (fail closed), stav ticku max. 4096 entit, buffer omezený počtem ticků; fuzz `snapshot_buffer` | součet přes 1024 session v nejhorším případě ~120 MB → globální rozpočet paměti zvážit v M7 |
 
 ### 1.5 Předpoklady
 - Server poslouchá jen na loopbacku (`ConfigError::NonLoopbackBind`), dokud nejsou hotové P0 a P1 z tabulky výše.

@@ -1,7 +1,7 @@
 //! Client sessions: state, bounded input queue, rate limiter.
 
 use sixm_movement::MoveInput;
-use sixm_proto::{PlayerInput, SnapshotAck};
+use sixm_proto::{PlayerInput, Snapshot, SnapshotAck};
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -57,6 +57,14 @@ pub struct SessionLimits {
     /// Largest jump of `newest_seq` past the last received input. Loss of a
     /// few datagrams makes small gaps; a client never skips hundreds.
     pub max_input_seq_gap: u32,
+    /// Snapshots kept per session as delta bases (protocol v7), capped at
+    /// `Snapshot::MAX_BASE_AGE`; 0 = always full snapshots. Entries older
+    /// than the newest ack are dropped, so normally only ~RTT ticks stay. 🧪
+    pub delta_history: usize,
+    /// Upper bound of entities over all kept delta bases of one session
+    /// (memory: ~24 B each, so 4096 ≈ 100 kB). Large views keep fewer ticks;
+    /// a client that never acks cannot make the server hold more. 🧪
+    pub delta_history_entities: usize,
 }
 
 impl Default for SessionLimits {
@@ -76,6 +84,8 @@ impl Default for SessionLimits {
             input_burst: 40,
             max_pending_inputs: 8,
             max_input_seq_gap: 256,
+            delta_history: 32,
+            delta_history_entities: 4096,
         }
     }
 }
@@ -242,6 +252,37 @@ impl InputBatch {
     }
 }
 
+/// One other entity as sent in a snapshot: `(index << 32) | generation`
+/// and the absolute quantized position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SentEntity {
+    pub key: u64,
+    pub q: [i32; 3],
+}
+
+impl SentEntity {
+    pub fn key_of(index: u32, generation: u32) -> u64 {
+        (u64::from(index) << 32) | u64::from(generation)
+    }
+
+    pub fn index(&self) -> u32 {
+        (self.key >> 32) as u32
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // low half by design
+    pub fn generation(&self) -> u32 {
+        self.key as u32
+    }
+}
+
+/// The other entities of one sent snapshot, sorted by key: what the client
+/// holds for `tick` once it arrived complete (delta base, protocol v7).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SentView {
+    pub tick: u64,
+    pub others: Vec<SentEntity>,
+}
+
 /// Newest acknowledgement accepted from a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AckState {
@@ -279,6 +320,13 @@ pub struct Session {
     max_input_seq_gap: u32,
     /// Newest input applied by the tick; sent back in snapshots.
     pub last_processed_input: Option<u32>,
+    /// Sent snapshots usable as delta bases, oldest first; at most
+    /// `delta_history` entries, none older than the newest ack.
+    sent_views: VecDeque<SentView>,
+    delta_history: usize,
+    /// Entities in `sent_views` (kept within `delta_history_entities`).
+    sent_entities: usize,
+    delta_history_entities: usize,
 }
 
 impl Session {
@@ -302,6 +350,12 @@ impl Session {
             pending_inputs: VecDeque::with_capacity(limits.max_pending_inputs),
             max_pending_inputs: limits.max_pending_inputs,
             max_input_seq_gap: limits.max_input_seq_gap,
+            sent_views: VecDeque::new(),
+            delta_history: limits
+                .delta_history
+                .min(usize::try_from(Snapshot::MAX_BASE_AGE).unwrap_or(usize::MAX)),
+            sent_entities: 0,
+            delta_history_entities: limits.delta_history_entities,
             last_processed_input: None,
         }
     }
@@ -382,7 +436,64 @@ impl Session {
             last_tick: ack.last_tick,
             history: ack.history,
         });
+        // Only the newest acked tick is ever a base; older views are useless.
+        while self
+            .sent_views
+            .front()
+            .is_some_and(|v| v.tick < ack.last_tick)
+        {
+            self.pop_sent();
+        }
         true
+    }
+
+    /// Base for this tick's delta: the view of the newest acked tick, if it
+    /// is still kept. The ack only selects among the server's own views
+    /// (nothing is allocated or trusted from the client's value).
+    pub fn delta_base(&self) -> Option<&SentView> {
+        let acked = self.acked?.last_tick;
+        self.sent_views.iter().find(|v| v.tick == acked)
+    }
+
+    /// Remembers what was sent for `view.tick`, dropping the oldest views
+    /// beyond `delta_history` ticks or `delta_history_entities` entities.
+    /// Returns a recycled buffer (a dropped view's) for the next tick.
+    pub fn record_sent(&mut self, view: SentView) -> Option<Vec<SentEntity>> {
+        if self.delta_history == 0 || view.others.len() > self.delta_history_entities {
+            self.clear_sent();
+            return Some(view.others);
+        }
+        self.sent_entities = self.sent_entities.saturating_add(view.others.len());
+        self.sent_views.push_back(view);
+        let mut recycled = None;
+        while self.sent_views.len() > self.delta_history
+            || self.sent_entities > self.delta_history_entities
+        {
+            recycled = self.pop_sent().or(recycled);
+        }
+        recycled
+    }
+
+    fn pop_sent(&mut self) -> Option<Vec<SentEntity>> {
+        let view = self.sent_views.pop_front()?;
+        self.sent_entities = self.sent_entities.saturating_sub(view.others.len());
+        Some(view.others)
+    }
+
+    /// Forgets all bases (the next snapshot is full).
+    pub fn clear_sent(&mut self) {
+        self.sent_views.clear();
+        self.sent_entities = 0;
+    }
+
+    /// Number of kept delta bases (memory bound tests).
+    pub fn sent_views_len(&self) -> usize {
+        self.sent_views.len()
+    }
+
+    /// Entities over all kept delta bases (memory bound tests).
+    pub fn sent_entities(&self) -> usize {
+        self.sent_entities
     }
 
     pub fn age(&self, now: Instant) -> Duration {
@@ -481,5 +592,103 @@ mod tests {
             s.add_violation(later);
         }
         assert_eq!(s.violation_score(later), 3);
+    }
+    fn view(tick: u64) -> SentView {
+        SentView {
+            tick,
+            others: vec![SentEntity {
+                key: SentEntity::key_of(1, 2),
+                q: [0; 3],
+            }],
+        }
+    }
+
+    fn ack(last_tick: u64) -> SnapshotAck {
+        SnapshotAck {
+            last_tick,
+            history: 0,
+        }
+    }
+
+    /// Delta bases are bounded without acks, pruned by acks, and only the
+    /// newest acked tick is ever a base.
+    #[test]
+    fn sent_views_are_bounded_and_follow_acks() {
+        let now = Instant::now();
+        let limits = SessionLimits {
+            delta_history: 4,
+            ..SessionLimits::default()
+        };
+        let mut s = Session::new(SessionId(1), &limits, now);
+        assert!(s.delta_base().is_none());
+        for tick in 1..=10 {
+            let recycled = s.record_sent(view(tick));
+            assert_eq!(recycled.is_some(), tick > 4, "oldest buffer recycled");
+        }
+        assert_eq!(s.sent_views_len(), 4);
+        // Acked tick no longer kept: no base.
+        s.record_ack(ack(5));
+        assert!(s.delta_base().is_none());
+        assert_eq!(s.sent_views_len(), 4);
+        s.record_ack(ack(8));
+        assert_eq!(s.delta_base().map(|v| v.tick), Some(8));
+        assert_eq!(s.sent_views_len(), 3, "views before the ack dropped");
+        // Reordered older ack: base unchanged.
+        s.record_ack(ack(7));
+        assert_eq!(s.delta_base().map(|v| v.tick), Some(8));
+        s.clear_sent();
+        assert!(s.delta_base().is_none());
+    }
+
+    /// A client that never acks, with a large view, cannot make the server
+    /// keep more than the entity budget.
+    #[test]
+    fn sent_views_respect_the_entity_budget() {
+        let now = Instant::now();
+        let limits = SessionLimits {
+            delta_history_entities: 1000,
+            ..SessionLimits::default()
+        };
+        let mut s = Session::new(SessionId(1), &limits, now);
+        let big = |tick: u64, n: u64| SentView {
+            tick,
+            others: (0..n).map(|k| SentEntity { key: k, q: [0; 3] }).collect(),
+        };
+        for tick in 0..100 {
+            s.record_sent(big(tick, 300));
+            assert!(s.sent_entities() <= 1000);
+            let kept: usize = s.sent_views.iter().map(|v| v.others.len()).sum();
+            assert_eq!(kept, s.sent_entities());
+        }
+        assert_eq!(s.sent_views_len(), 3);
+        // A single view over the budget is not kept at all.
+        assert!(s.record_sent(big(100, 1001)).is_some());
+        assert_eq!((s.sent_views_len(), s.sent_entities()), (0, 0));
+    }
+
+    #[test]
+    fn delta_history_is_capped_and_can_be_disabled() {
+        let now = Instant::now();
+        let off = SessionLimits {
+            delta_history: 0,
+            ..SessionLimits::default()
+        };
+        let mut s = Session::new(SessionId(1), &off, now);
+        assert!(s.record_sent(view(1)).is_some());
+        s.record_ack(ack(1));
+        assert!(s.delta_base().is_none());
+
+        let huge = SessionLimits {
+            delta_history: usize::MAX,
+            ..SessionLimits::default()
+        };
+        let mut s = Session::new(SessionId(1), &huge, now);
+        for tick in 0..100 {
+            s.record_sent(view(tick));
+        }
+        assert_eq!(
+            s.sent_views_len(),
+            usize::try_from(Snapshot::MAX_BASE_AGE).unwrap()
+        );
     }
 }

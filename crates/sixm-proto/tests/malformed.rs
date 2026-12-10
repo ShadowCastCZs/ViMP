@@ -54,6 +54,9 @@ fn samples() -> Vec<(Vec<u8>, Channel, Direction)> {
         part: 0,
         part_count: 32,
         last_processed_input: Some(u32::MAX),
+        base_tick: Some(u64::MAX - Snapshot::MAX_BASE_AGE),
+        moved: BoundedVec::default(),
+        removed: BoundedVec::default(),
         origin: [MAX_QUANT, -MAX_QUANT, 0],
         own: Some(EntityState {
             entity_index: u32::MAX,

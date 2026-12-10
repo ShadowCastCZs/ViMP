@@ -586,7 +586,10 @@ mod tests {
             last_processed_input: None,
             origin: [0; 3],
             own: None,
+            base_tick: None,
             entities: sixm_proto::BoundedVec::default(),
+            moved: sixm_proto::BoundedVec::default(),
+            removed: sixm_proto::BoundedVec::default(),
         };
         let mut good = [0u8; 64];
         let n = encode_frame(&snap, &mut good).unwrap();

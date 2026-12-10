@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use sixm_proto::{Snapshot, SnapshotAck};
+use sixm_proto::{Snapshot, SnapshotAck, apply_offset, dequantize};
 
 /// Entity handle as replicated: (index, generation).
 pub type EntityKey = (u32, u32);
@@ -19,10 +19,33 @@ pub type EntityKey = (u32, u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertOutcome {
     Inserted,
-    /// Part already received for this tick.
+    /// Part already received for this tick, or inconsistent with the parts
+    /// received before (`part_count`, `base_tick`).
     Duplicate,
     /// Older than everything kept in a full buffer.
     Stale,
+}
+
+/// Delta parts of one tick waiting for the remaining parts (protocol v7).
+/// Bounded by the parts' own bounds (`MAX_PARTS` × `MAX_ENTITIES` per list).
+#[derive(Debug, Clone, Default)]
+struct PendingDelta {
+    /// New entities, absolute (origin already applied).
+    added: Vec<(EntityKey, [i32; 3])>,
+    /// Offsets from the base position.
+    moved: Vec<(EntityKey, [i32; 3])>,
+    removed: Vec<EntityKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    /// Full snapshot (parts usable as they come) or a delta still waiting.
+    Open,
+    /// Delta applied to its base: the state is complete.
+    Resolved,
+    /// Delta that cannot be applied (base missing, inconsistent changes);
+    /// never shown and never acknowledged.
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -32,10 +55,22 @@ struct Entry {
     parts_seen: u32,
     /// From the first part received; parts that disagree are ignored.
     part_count: u8,
-    entities: BTreeMap<EntityKey, [f32; 3]>,
+    base_tick: Option<u64>,
+    resolution: Resolution,
+    /// The receiver's own entity (exact).
+    own: Option<(EntityKey, [f32; 3])>,
+    /// Other entities, absolute quantized positions.
+    others: BTreeMap<EntityKey, [i32; 3]>,
+    pending: PendingDelta,
 }
 
-/// Bounded, tick-ordered buffer of received snapshots (parts are merged).
+/// Bounded, tick-ordered buffer of received snapshots (parts are merged,
+/// deltas applied to their base).
+///
+/// Deltas refer to ticks up to `Snapshot::MAX_BASE_AGE` back, so the
+/// capacity should be larger than that (see [`SnapshotBuffer::DELTA_CAPACITY`]);
+/// a delta whose base is gone is dropped and the server falls back to full
+/// snapshots once acks stop.
 #[derive(Debug, Clone)]
 pub struct SnapshotBuffer {
     entries: VecDeque<Entry>,
@@ -43,6 +78,15 @@ pub struct SnapshotBuffer {
 }
 
 impl SnapshotBuffer {
+    /// Most other entities one tick may hold: what a full snapshot can carry.
+    /// A chain of deltas that grows past it fails, so a hostile server
+    /// cannot grow the client's memory without bound.
+    pub const MAX_STATE_ENTITIES: usize = Snapshot::MAX_PARTS as usize * Snapshot::MAX_ENTITIES;
+
+    /// Smallest capacity that keeps every base a server may use.
+    #[allow(clippy::cast_possible_truncation)] // small constant
+    pub const DELTA_CAPACITY: usize = Snapshot::MAX_BASE_AGE as usize + 2;
+
     /// `capacity` is clamped to at least 2 (needed to interpolate).
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(2);
@@ -86,7 +130,11 @@ impl SnapshotBuffer {
                         tick: snap.server_tick,
                         parts_seen: 0,
                         part_count: snap.part_count,
-                        entities: BTreeMap::new(),
+                        base_tick: snap.base_tick,
+                        resolution: Resolution::Open,
+                        own: None,
+                        others: BTreeMap::new(),
+                        pending: PendingDelta::default(),
                     },
                 );
                 match self.entries.get_mut(pos) {
@@ -95,14 +143,40 @@ impl SnapshotBuffer {
                 }
             }
         };
-        if entry.parts_seen & bit != 0 || snap.part_count != entry.part_count {
+        if entry.parts_seen & bit != 0
+            || snap.part_count != entry.part_count
+            || snap.base_tick != entry.base_tick
+        {
             return InsertOutcome::Duplicate;
         }
         entry.parts_seen |= bit;
-        for s in snap.states() {
-            entry
-                .entities
-                .insert((s.entity_index, s.entity_generation), s.position);
+        if let Some(own) = snap.own {
+            entry.own = Some(((own.entity_index, own.entity_generation), own.position));
+        }
+        let added =
+            snap.entities.as_slice().iter().filter_map(|e| {
+                Some(((e.entity_index, e.entity_generation), snap.quantized_of(e)?))
+            });
+        if entry.base_tick.is_none() {
+            entry.others.extend(added);
+        } else if entry.resolution == Resolution::Open {
+            let p = &mut entry.pending;
+            p.added.extend(added);
+            p.moved.extend(
+                snap.moved
+                    .as_slice()
+                    .iter()
+                    .map(|e| ((e.entity_index, e.entity_generation), e.offset)),
+            );
+            p.removed.extend(
+                snap.removed
+                    .as_slice()
+                    .iter()
+                    .map(|r| (r.entity_index, r.entity_generation)),
+            );
+        }
+        if entry.base_tick.is_some() && entry.all_parts() {
+            self.resolve(pos);
         }
         while self.entries.len() > self.capacity {
             self.entries.pop_front();
@@ -110,7 +184,53 @@ impl SnapshotBuffer {
         InsertOutcome::Inserted
     }
 
-    /// Whether every part of `tick` arrived.
+    /// Applies the complete delta at `pos` to its base. Any inconsistency
+    /// (base missing or itself incomplete, removing or moving an entity the
+    /// base lacks, adding one it has, a position out of range, more than
+    /// [`Self::MAX_STATE_ENTITIES`]) fails the tick: fail closed, the client
+    /// never shows or acks a guess.
+    fn resolve(&mut self, pos: usize) {
+        let Some(base_tick) = self.entries.get(pos).and_then(|e| e.base_tick) else {
+            return;
+        };
+        let base = self
+            .entries
+            .iter()
+            .find(|e| e.tick == base_tick && e.complete())
+            .map(|e| e.others.clone());
+        let Some(entry) = self.entries.get_mut(pos) else {
+            return;
+        };
+        let pending = std::mem::take(&mut entry.pending);
+        let resolved = base.and_then(|mut others| {
+            for key in pending.removed {
+                others.remove(&key)?;
+            }
+            for (key, offset) in pending.moved {
+                let q = others.get_mut(&key)?;
+                *q = apply_offset(*q, offset)?;
+            }
+            for (key, q) in pending.added {
+                if others.insert(key, q).is_some() {
+                    return None;
+                }
+            }
+            (others.len() <= Self::MAX_STATE_ENTITIES).then_some(others)
+        });
+        match resolved {
+            Some(others) => {
+                entry.others = others;
+                entry.resolution = Resolution::Resolved;
+            }
+            None => {
+                entry.others.clear();
+                entry.resolution = Resolution::Failed;
+            }
+        }
+    }
+
+    /// Whether every part of `tick` arrived (and, for a delta, it was
+    /// applied to its base).
     pub fn is_complete(&self, tick: u64) -> bool {
         self.entries
             .iter()
@@ -137,23 +257,29 @@ impl SnapshotBuffer {
         })
     }
 
-    /// Positions at fractional server tick `t`.
+    /// Positions at fractional server tick `t`, from the ticks that can be
+    /// shown (full snapshots, even partial, and applied deltas).
     pub fn sample(&self, t: f64) -> BTreeMap<EntityKey, [f32; 3]> {
-        let (Some(first), Some(last)) = (self.entries.front(), self.entries.back()) else {
+        let mut shown = self.entries.iter().filter(|e| e.showable());
+        let Some(first) = shown.next() else {
             return BTreeMap::new();
         };
         if t <= tick_f64(first.tick) {
-            return first.entities.clone();
+            return first.positions();
         }
-        if t >= tick_f64(last.tick) {
-            return last.entities.clone();
+        // Last shown tick at or before `t`, and the next one after it.
+        let mut a = first;
+        let mut b = None;
+        for e in shown {
+            if tick_f64(e.tick) <= t {
+                a = e;
+            } else {
+                b = Some(e);
+                break;
+            }
         }
-        let after = self.entries.partition_point(|e| tick_f64(e.tick) <= t);
-        let (Some(a), Some(b)) = (
-            after.checked_sub(1).and_then(|i| self.entries.get(i)),
-            self.entries.get(after),
-        ) else {
-            return last.entities.clone();
+        let Some(b) = b else {
+            return a.positions();
         };
         let span = tick_f64(b.tick) - tick_f64(a.tick);
         let alpha = if span > 0.0 {
@@ -161,27 +287,49 @@ impl SnapshotBuffer {
         } else {
             1.0
         };
-        a.entities
-            .iter()
+        let (pa, pb) = (a.positions(), b.positions());
+        pa.into_iter()
             .map(|(key, pa)| {
-                let pos = match b.entities.get(key) {
-                    Some(pb) => lerp(*pa, *pb, alpha),
+                let pos = match pb.get(&key) {
+                    Some(pb) => lerp(pa, *pb, alpha),
                     // Missing in the later snapshot (lost part or despawn):
                     // hold, do not guess.
-                    None => *pa,
+                    None => pa,
                 };
-                (*key, pos)
+                (key, pos)
             })
             .collect()
     }
 }
 
 impl Entry {
-    fn complete(&self) -> bool {
+    fn all_parts(&self) -> bool {
         let all = 1u32
             .checked_shl(u32::from(self.part_count))
             .map_or(u32::MAX, |b| b.wrapping_sub(1));
         self.part_count > 0 && self.parts_seen & all == all
+    }
+
+    /// The whole state of this tick is known.
+    fn complete(&self) -> bool {
+        match self.base_tick {
+            None => self.all_parts(),
+            Some(_) => self.resolution == Resolution::Resolved,
+        }
+    }
+
+    /// Usable for interpolation: a full snapshot (also partial: entities of
+    /// lost parts just hold) or an applied delta.
+    fn showable(&self) -> bool {
+        self.base_tick.is_none() || self.resolution == Resolution::Resolved
+    }
+
+    fn positions(&self) -> BTreeMap<EntityKey, [f32; 3]> {
+        self.others
+            .iter()
+            .map(|(key, q)| (*key, q.map(dequantize)))
+            .chain(self.own)
+            .collect()
     }
 }
 
@@ -269,7 +417,7 @@ impl Interpolator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sixm_proto::{BoundedVec, QuantEntity, quantize};
+    use sixm_proto::{BoundedVec, MAX_QUANT, QuantEntity, quantize};
 
     fn snap(tick: u64, part: u8, parts: u8, ents: &[(u32, f32)]) -> Snapshot {
         let entities: Vec<QuantEntity> = ents
@@ -284,10 +432,13 @@ mod tests {
             server_tick: tick,
             part,
             part_count: parts,
+            base_tick: None,
             last_processed_input: None,
             origin: [0; 3],
             own: None,
             entities: BoundedVec::try_from(entities).unwrap(),
+            moved: BoundedVec::default(),
+            removed: BoundedVec::default(),
         }
     }
 
@@ -505,5 +656,174 @@ mod tests {
         b.insert(&snap(5, 0, 2, &[]));
         assert_eq!(b.insert(&snap(5, 1, 3, &[])), InsertOutcome::Duplicate);
         assert!(!b.is_complete(5));
+    }
+
+    /// Delta part: `added` (index, x metres), `moved` (index, x offset in
+    /// quantization units), `removed` indices; generation 0, y = z = 0.
+    fn delta(
+        tick: u64,
+        base: u64,
+        (part, parts): (u8, u8),
+        added: &[(u32, f32)],
+        moved: &[(u32, i32)],
+        removed: &[u32],
+    ) -> Snapshot {
+        let q = |i: u32, x: i32| QuantEntity {
+            entity_index: i,
+            entity_generation: 0,
+            offset: [x, 0, 0],
+        };
+        Snapshot {
+            base_tick: Some(base),
+            entities: BoundedVec::try_from(
+                added
+                    .iter()
+                    .map(|&(i, x)| q(i, quantize(x).unwrap()))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            moved: BoundedVec::try_from(moved.iter().map(|&(i, d)| q(i, d)).collect::<Vec<_>>())
+                .unwrap(),
+            removed: BoundedVec::try_from(
+                removed
+                    .iter()
+                    .map(|&i| sixm_proto::EntityRef {
+                        entity_index: i,
+                        entity_generation: 0,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            ..snap(tick, part, parts, &[])
+        }
+    }
+
+    fn xs(m: &BTreeMap<EntityKey, [f32; 3]>) -> Vec<(u32, f32)> {
+        m.iter().map(|(k, p)| (k.0, p[0])).collect()
+    }
+
+    #[test]
+    fn deltas_apply_to_their_base_and_chain() {
+        let mut b = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
+        b.insert(&snap(10, 0, 1, &[(1, 1.0), (2, 2.0), (3, 3.0)]));
+        // 1 moves +0.5 m (64 units), 2 leaves, 3 unchanged, 4 appears.
+        b.insert(&delta(11, 10, (0, 1), &[(4, 4.0)], &[(1, 64)], &[2]));
+        assert!(b.is_complete(11));
+        assert_eq!(xs(&b.sample(11.0)), vec![(1, 1.5), (3, 3.0), (4, 4.0)]);
+        // A delta against the delta.
+        b.insert(&delta(12, 11, (0, 1), &[], &[(4, -128)], &[1]));
+        assert_eq!(xs(&b.sample(12.0)), vec![(3, 3.0), (4, 3.0)]);
+        assert_eq!(b.ack().map(|a| (a.last_tick, a.history)), Some((12, 0b11)));
+    }
+
+    #[test]
+    fn delta_without_its_base_is_never_shown_or_acked() {
+        let mut b = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
+        b.insert(&snap(10, 0, 1, &[(1, 1.0)]));
+        // Base 9 never arrived; base 10 exists but is incomplete for 12.
+        b.insert(&delta(11, 9, (0, 1), &[(2, 2.0)], &[], &[]));
+        b.insert(&snap(13, 0, 2, &[(1, 5.0)]));
+        b.insert(&delta(14, 13, (0, 1), &[], &[], &[]));
+        for tick in [11, 13, 14] {
+            assert!(!b.is_complete(tick), "{tick}");
+        }
+        assert_eq!(b.ack().map(|a| a.last_tick), Some(10));
+        // Failed deltas are skipped (entity 2 never shows): 11 lies between
+        // 10 and the partial full snapshot 13.
+        let at11 = b.sample(11.0);
+        assert_eq!(at11.keys().copied().collect::<Vec<_>>(), vec![(1, 0)]);
+        assert!((at11[&(1, 0)][0] - (1.0 + 4.0 / 3.0)).abs() < 1e-5);
+        assert_eq!(xs(&b.sample(14.0)), vec![(1, 5.0)]);
+    }
+
+    /// Changes that contradict the base fail the whole tick (fail closed).
+    #[test]
+    fn inconsistent_delta_fails_closed() {
+        let edge = MAX_QUANT;
+        type Case<'a> = (&'a [(u32, f32)], &'a [(u32, i32)], &'a [u32]);
+        let cases: [Case; 5] = [
+            (&[], &[], &[9]),         // removes an unknown entity
+            (&[], &[(9, 1)], &[]),    // moves an unknown entity
+            (&[(1, 0.0)], &[], &[]),  // adds one the base has
+            (&[], &[(1, edge)], &[]), // moves out of the world
+            (&[], &[(1, 1)], &[1]),   // removed first, then moved
+        ];
+        for (added, moved, removed) in cases {
+            let mut b = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
+            b.insert(&snap(10, 0, 1, &[(1, 1.0)]));
+            assert_eq!(
+                b.insert(&delta(11, 10, (0, 1), added, moved, removed)),
+                InsertOutcome::Inserted
+            );
+            assert!(!b.is_complete(11), "{added:?} {moved:?} {removed:?}");
+            assert_eq!(b.ack().map(|a| a.last_tick), Some(10));
+            assert_eq!(xs(&b.sample(11.0)), vec![(1, 1.0)]);
+        }
+    }
+
+    #[test]
+    fn delta_waits_for_all_parts_of_one_base() {
+        let mut b = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
+        b.insert(&snap(10, 0, 1, &[(1, 1.0), (2, 2.0)]));
+        b.insert(&delta(11, 10, (1, 2), &[], &[(2, 128)], &[]));
+        assert!(!b.is_complete(11));
+        // Not shown while incomplete: tick 10 holds.
+        assert_eq!(xs(&b.sample(11.0)), vec![(1, 1.0), (2, 2.0)]);
+        // A part claiming another base or part count is ignored.
+        assert_eq!(
+            b.insert(&delta(11, 9, (0, 2), &[], &[], &[1])),
+            InsertOutcome::Duplicate
+        );
+        assert_eq!(
+            b.insert(&delta(11, 10, (0, 3), &[], &[], &[1])),
+            InsertOutcome::Duplicate
+        );
+        assert!(!b.is_complete(11));
+        b.insert(&delta(11, 10, (0, 2), &[], &[], &[1]));
+        assert!(b.is_complete(11));
+        assert_eq!(xs(&b.sample(11.0)), vec![(2, 3.0)]);
+        // Replayed part after completion changes nothing.
+        assert_eq!(
+            b.insert(&delta(11, 10, (1, 2), &[], &[(2, 128)], &[])),
+            InsertOutcome::Duplicate
+        );
+        assert_eq!(xs(&b.sample(11.0)), vec![(2, 3.0)]);
+    }
+
+    /// Deltas that keep adding entities cannot grow the state past what a
+    /// full snapshot could carry (hostile server).
+    #[test]
+    fn delta_chain_cannot_grow_state_without_bound() {
+        let mut b = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
+        b.insert(&snap(1, 0, 1, &[]));
+        let per_tick = Snapshot::MAX_ENTITIES;
+        let mut next = 0u32;
+        let mut tick = 1u64;
+        let mut failed_at = None;
+        while failed_at.is_none() && tick < 40 {
+            tick += 1;
+            for part in 0..Snapshot::MAX_PARTS {
+                let added: Vec<(u32, f32)> = (0..per_tick)
+                    .map(|_| {
+                        next += 1;
+                        (next, 0.0)
+                    })
+                    .collect();
+                b.insert(&delta(
+                    tick,
+                    tick - 1,
+                    (part, Snapshot::MAX_PARTS),
+                    &added,
+                    &[],
+                    &[],
+                ));
+            }
+            if !b.is_complete(tick) {
+                failed_at = Some(tick);
+            }
+        }
+        // The first delta reaches the limit exactly; the second exceeds it.
+        assert_eq!(failed_at, Some(3));
+        assert_eq!(b.sample(2.0).len(), SnapshotBuffer::MAX_STATE_ENTITIES);
     }
 }

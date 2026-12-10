@@ -238,11 +238,17 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
                                 last_acked = Some(ack.last_tick);
                             }
                             trace.bytes = trace.bytes.saturating_add(len as u64);
-                            trace.arrivals.push(Arrival {
+                            let arrival = Arrival {
                                 at: t0.elapsed(),
                                 tick: snap.server_tick,
                                 part_count: snap.part_count,
-                            });
+                            };
+                            trace.arrivals.push(arrival);
+                            // A delta tick can be shown only once complete
+                            // (all parts, base applied); a full one at once.
+                            if snap.base_tick.is_none() || acks.is_complete(snap.server_tick) {
+                                trace.shown.push(arrival);
+                            }
                         }
                         Err(_) => break,
                     }
@@ -309,6 +315,8 @@ struct ClientTrace {
     reconciles: u64,
     unconfirmed: usize,
     arrivals: Vec<Arrival>,
+    /// Arrivals that made a tick showable (interpolation replay).
+    shown: Vec<Arrival>,
     bytes: u64,
     rejected: u64,
     rtt: Duration,
@@ -409,7 +417,7 @@ fn report(traces: &[ClientTrace], window: Duration) {
     );
 }
 
-/// Replays each client's real arrivals through the client `Interpolator`
+/// Replays when each client could show a tick (see `ClientTrace::shown`) through the client `Interpolator`
 /// at 120 fps (after a 1 s warm-up) and returns the share of frames where
 /// the render tick was past the newest snapshot (entity held still).
 #[allow(clippy::cast_precision_loss)]
@@ -418,14 +426,14 @@ fn hold_fraction(traces: &[ClientTrace], delay_ticks: f64) -> f64 {
     use sixm_proto::{BoundedVec, Snapshot};
     let (mut frames, mut holds) = (0u64, 0u64);
     for t in traces {
-        let Some(end) = t.arrivals.last().map(|a| a.at) else {
+        let Some(end) = t.shown.last().map(|a| a.at) else {
             continue;
         };
         let mut interp = Interpolator::new(t.tick_rate, delay_ticks, 64);
         let mut ai = 0;
         let mut now = Duration::ZERO;
         while now <= end {
-            while let Some(a) = t.arrivals.get(ai) {
+            while let Some(a) = t.shown.get(ai) {
                 if a.at > now {
                     break;
                 }
@@ -436,7 +444,10 @@ fn hold_fraction(traces: &[ClientTrace], delay_ticks: f64) -> f64 {
                     last_processed_input: None,
                     origin: [0; 3],
                     own: None,
+                    base_tick: None,
                     entities: BoundedVec::default(),
+                    moved: BoundedVec::default(),
+                    removed: BoundedVec::default(),
                 };
                 interp.on_snapshot(&snap, a.at);
                 ai += 1;

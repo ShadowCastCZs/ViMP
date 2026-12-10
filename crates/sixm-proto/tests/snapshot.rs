@@ -1,11 +1,12 @@
-//! Snapshot message (protocol v6): exact own entity, quantized others,
-//! size limit, field validation, direction.
+//! Snapshot message (protocol v7): exact own entity, quantized others,
+//! deltas against a base tick, size limit, field validation, direction.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use sixm_proto::frame::MAX_DATAGRAM_FRAME;
 use sixm_proto::{
-    BoundedVec, Channel, Direction, EntityState, MAX_COORD, MAX_QUANT, MessageType, ProtoError,
-    QUANT_PER_M, QuantEntity, Snapshot, decode_frame, dequantize, encode_frame, quantize,
+    BoundedVec, Channel, Direction, EntityRef, EntityState, MAX_COORD, MAX_QUANT, MessageType,
+    ProtoError, QUANT_PER_M, QuantEntity, Snapshot, decode_frame, dequantize, encode_frame,
+    quantize,
 };
 
 fn own(pos: [f32; 3]) -> EntityState {
@@ -30,11 +31,16 @@ fn snapshot(entities: Vec<QuantEntity>) -> Snapshot {
         part: 0,
         part_count: 1,
         last_processed_input: Some(u32::MAX),
+        base_tick: None,
+        moved: BoundedVec::default(),
+        removed: BoundedVec::default(),
         origin: [0; 3],
         own: Some(own([-MAX_COORD, MAX_COORD, 0.5])),
         entities: BoundedVec::try_from(entities).unwrap(),
     }
 }
+
+const NO_REFS: Vec<(u32, u32)> = Vec::new();
 
 fn roundtrip(msg: &Snapshot) -> Result<Snapshot, ProtoError> {
     let mut buf = [0u8; 4096];
@@ -150,10 +156,13 @@ fn rejects_bad_own_entity() {
             1u64,
             0u8,
             1u8,
+            None::<u64>,
             None::<u32>,
             [0i32; 3],
             Some((1u32, 1u32, [0.0f32, bad, 0.0])),
             Vec::<(u32, u32, [i32; 3])>::new(),
+            Vec::<(u32, u32, [i32; 3])>::new(),
+            Vec::<(u32, u32)>::new(),
         ));
         assert_eq!(
             decode_raw(&bytes),
@@ -171,7 +180,18 @@ fn rejects_bad_own_entity() {
 fn rejects_out_of_range_origin_and_offsets() {
     let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
     for origin in [[MAX_QUANT + 1, 0, 0], [0, i32::MIN, 0], [0, 0, i32::MAX]] {
-        let bytes = raw(&(1u64, 0u8, 1u8, None::<u32>, origin, None::<()>, &none));
+        let bytes = raw(&(
+            1u64,
+            0u8,
+            1u8,
+            None::<u64>,
+            None::<u32>,
+            origin,
+            None::<()>,
+            &none,
+            &none,
+            &NO_REFS,
+        ));
         assert_eq!(
             decode_raw(&bytes),
             Err(ProtoError::InvalidField("origin")),
@@ -188,10 +208,13 @@ fn rejects_out_of_range_origin_and_offsets() {
             1u64,
             0u8,
             1u8,
+            None::<u64>,
             None::<u32>,
             origin,
             None::<()>,
             vec![(1u32, 1u32, offset)],
+            &none,
+            &NO_REFS,
         ));
         assert_eq!(
             decode_raw(&bytes),
@@ -222,11 +245,197 @@ fn rejects_bad_parts() {
 fn rejects_too_many_entities() {
     // Tiny entities fit the byte limit, so the element bound must catch it.
     let many = vec![(1u32, 1u32, [0i32; 3]); Snapshot::MAX_ENTITIES + 1];
-    let bytes = raw(&(1u64, 0u8, 1u8, None::<u32>, [0i32; 3], None::<()>, many));
+    let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+    let bytes = raw(&(
+        1u64,
+        0u8,
+        1u8,
+        None::<u64>,
+        None::<u32>,
+        [0i32; 3],
+        None::<()>,
+        &many,
+        &none,
+        &NO_REFS,
+    ));
     assert!(bytes.len() <= MAX_DATAGRAM_FRAME);
     assert_eq!(decode_raw(&bytes), Err(ProtoError::Malformed));
     // A short payload that *declares* many entities fails without allocating.
-    let mut lying = raw(&(1u64, 0u8, 1u8, None::<u32>, [0i32; 3], None::<()>));
+    let mut lying = raw(&(
+        1u64,
+        0u8,
+        1u8,
+        None::<u64>,
+        None::<u32>,
+        [0i32; 3],
+        None::<()>,
+    ));
     lying.extend_from_slice(&[0xC8, 0x01]); // declares 200 entities, none follow
     assert_eq!(decode_raw(&lying), Err(ProtoError::Malformed));
+}
+
+/// Protocol v7: a delta (base, moved, removed) survives the round trip and
+/// a full snapshot cannot carry delta lists.
+#[test]
+fn delta_roundtrip_and_lists_need_a_base() {
+    let mut msg = snapshot(vec![quant(3, [5, -5, 0])]);
+    msg.server_tick = 100;
+    msg.base_tick = Some(100 - Snapshot::MAX_BASE_AGE);
+    msg.moved =
+        BoundedVec::try_from(vec![quant(1, [Snapshot::MAX_MOVE, -Snapshot::MAX_MOVE, 1])]).unwrap();
+    msg.removed = BoundedVec::try_from(vec![EntityRef {
+        entity_index: 2,
+        entity_generation: u32::MAX,
+    }])
+    .unwrap();
+    assert_eq!(roundtrip(&msg), Ok(msg.clone()));
+    assert!(msg.is_delta());
+
+    for full in [
+        Snapshot {
+            base_tick: None,
+            removed: BoundedVec::default(),
+            ..msg.clone()
+        },
+        Snapshot {
+            base_tick: None,
+            moved: BoundedVec::default(),
+            ..msg.clone()
+        },
+    ] {
+        assert_eq!(roundtrip(&full), Err(ProtoError::InvalidField("base_tick")));
+    }
+}
+
+#[test]
+fn rejects_bad_base_tick() {
+    // Same tick, future tick, too old, and underflow below tick 0.
+    for (tick, base) in [
+        (100u64, 100u64),
+        (100, 101),
+        (100, 100 - Snapshot::MAX_BASE_AGE - 1),
+        (0, u64::MAX),
+    ] {
+        let msg = Snapshot {
+            server_tick: tick,
+            base_tick: Some(base),
+            ..snapshot(vec![])
+        };
+        assert_eq!(
+            roundtrip(&msg),
+            Err(ProtoError::InvalidField("base_tick")),
+            "{tick} vs {base}"
+        );
+        // The same bytes from a hostile server fail on decode too.
+        let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+        let bytes = raw(&(
+            tick,
+            0u8,
+            1u8,
+            Some(base),
+            None::<u32>,
+            [0i32; 3],
+            None::<()>,
+            &none,
+            &none,
+            &NO_REFS,
+        ));
+        assert_eq!(
+            decode_raw(&bytes),
+            Err(ProtoError::InvalidField("base_tick"))
+        );
+    }
+}
+
+#[test]
+fn rejects_out_of_range_moves() {
+    for offset in [
+        [Snapshot::MAX_MOVE + 1, 0, 0],
+        [0, i32::MIN, 0],
+        [0, 0, i32::MAX],
+    ] {
+        let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+        let bytes = raw(&(
+            10u64,
+            0u8,
+            1u8,
+            Some(9u64),
+            None::<u32>,
+            [0i32; 3],
+            None::<()>,
+            &none,
+            vec![(1u32, 1u32, offset)],
+            &NO_REFS,
+        ));
+        assert_eq!(
+            decode_raw(&bytes),
+            Err(ProtoError::InvalidField("moved")),
+            "{offset:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_too_many_delta_entries() {
+    let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+    let many_moved = vec![(1u32, 1u32, [0i32; 3]); Snapshot::MAX_ENTITIES + 1];
+    let many_removed = vec![(1u32, 1u32); Snapshot::MAX_ENTITIES + 1];
+    let moved = raw(&(
+        10u64,
+        0u8,
+        1u8,
+        Some(9u64),
+        None::<u32>,
+        [0i32; 3],
+        None::<()>,
+        &none,
+        &many_moved,
+        &NO_REFS,
+    ));
+    let removed = raw(&(
+        10u64,
+        0u8,
+        1u8,
+        Some(9u64),
+        None::<u32>,
+        [0i32; 3],
+        None::<()>,
+        &none,
+        &none,
+        &many_removed,
+    ));
+    for bytes in [moved, removed] {
+        assert!(bytes.len() <= MAX_DATAGRAM_FRAME);
+        assert_eq!(decode_raw(&bytes), Err(ProtoError::Malformed));
+    }
+    // A removed list that declares 200 entries but carries none.
+    let mut lying = raw(&(
+        10u64,
+        0u8,
+        1u8,
+        Some(9u64),
+        None::<u32>,
+        [0i32; 3],
+        None::<()>,
+        &none,
+        &none,
+    ));
+    lying.extend_from_slice(&[0xC8, 0x01]);
+    assert_eq!(decode_raw(&lying), Err(ProtoError::Malformed));
+    // Trailing bytes after a complete snapshot are rejected.
+    let mut trailing = raw(&(
+        10u64,
+        0u8,
+        1u8,
+        None::<u64>,
+        None::<u32>,
+        [0i32; 3],
+        None::<()>,
+        &none,
+        &none,
+        &NO_REFS,
+    ));
+    assert!(decode_raw(&trailing).is_ok());
+    trailing.push(0);
+    assert!(decode_raw(&trailing).is_err());
 }

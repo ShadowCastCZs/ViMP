@@ -13,10 +13,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 sixm-proto = { path = "../crates/sixm-proto" }
+sixm-client = { path = "../crates/sixm-client" }
 
 [[bin]]
 name = "decode"
 path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_buffer"
+path = "fuzz_targets/snapshot_buffer.rs"
 test = false
 doc = false
 bench = false

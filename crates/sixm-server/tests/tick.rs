@@ -978,11 +978,11 @@ mod aoi_benchmark {
     use super::*;
 
     fn world(players: u16, spread_m: f32) -> (Server, Vec<SessionId>) {
-        let mut s = Server::new(
-            config(players),
-            SessionLimits::default(),
-            u32::from(players),
-        );
+        world_with(players, spread_m, SessionLimits::default())
+    }
+
+    fn world_with(players: u16, spread_m: f32, limits: SessionLimits) -> (Server, Vec<SessionId>) {
+        let mut s = Server::new(config(players), limits, u32::from(players));
         let now = Instant::now();
         let mut ids = Vec::new();
         while ids.len() < usize::from(players) {
@@ -1034,5 +1034,237 @@ mod aoi_benchmark {
                 );
             }
         }
+    }
+
+    /// Úloha 4, krok 3: cost and size of delta snapshots against full ones.
+    /// Every player moves a little each tick (worst case for deltas: all
+    /// entities "moved"), or only every 8th does; every client acks the
+    /// tick it just got (no loss).
+    #[test]
+    #[ignore = "benchmark"]
+    fn delta_benchmark() {
+        use sixm_proto::SnapshotAck;
+        for players in [64u16, 1024] {
+            for (name, spread) in [("300 m", 300.0), ("point", 0.0)] {
+                for moving_every in [1usize, 8] {
+                    for history in [0usize, 32] {
+                        let limits = SessionLimits {
+                            delta_history: history,
+                            ..SessionLimits::default()
+                        };
+                        let (mut s, ids) = world_with(players, spread, limits);
+                        let entities: Vec<_> = ids
+                            .iter()
+                            .map(|id| s.session(*id).unwrap().entity.unwrap())
+                            .collect();
+                        let mut now = Instant::now();
+                        let mut times = Vec::new();
+                        let mut bytes = 0usize;
+                        for t in 0..90usize {
+                            for (i, e) in entities.iter().enumerate() {
+                                if (i + t) % moving_every == 0 {
+                                    let p = s.entity(*e).unwrap().position;
+                                    s.set_entity_position(*e, [p[0] + 0.17, p[1] - 0.05, p[2]]);
+                                }
+                            }
+                            let start = Instant::now();
+                            s.tick();
+                            times.push(start.elapsed());
+                            let out = s.take_outgoing();
+                            if t >= 30 {
+                                bytes += out.iter().map(|o| o.frame.len()).sum::<usize>();
+                            }
+                            now += Duration::from_millis(33);
+                            let tick = s.tick_count();
+                            for id in &ids {
+                                let mut buf = [0u8; 32];
+                                let ack = SnapshotAck {
+                                    last_tick: tick,
+                                    history: 0,
+                                };
+                                let n = encode_frame(&ack, &mut buf).unwrap();
+                                s.receive(*id, Channel::Datagram, &buf[..n], now);
+                            }
+                        }
+                        let times = &mut times[30..];
+                        times.sort_unstable();
+                        let p50 = times[times.len() / 2];
+                        let p99 = times[times.len() * 99 / 100];
+                        println!(
+                            "DELTA {players:>5} {name:>6} moving 1/{moving_every} history {history:>2}: tick p50 {:>8.1} us, p99 {:>8.1} us, {:>6} B/tick per client",
+                            p50.as_secs_f64() * 1e6,
+                            p99.as_secs_f64() * 1e6,
+                            bytes / 60 / usize::from(players)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Úloha 4, krok 3: delta snapshots against the client's acks (protocol v7).
+mod delta {
+    use std::collections::{HashMap, VecDeque};
+
+    use super::*;
+    use sixm_client::interp::SnapshotBuffer;
+    use sixm_proto::{Direction, Snapshot, SnapshotAck, decode_frame, dequantize, quantize};
+
+    fn ack_bytes(last_tick: u64) -> Vec<u8> {
+        let mut buf = [0u8; 32];
+        let ack = SnapshotAck {
+            last_tick,
+            history: 0,
+        };
+        let n = encode_frame(&ack, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    /// Snapshot parts (with their frame size) per session for one tick.
+    fn tick_snaps(s: &mut Server) -> HashMap<SessionId, Vec<(Snapshot, usize)>> {
+        s.tick();
+        let mut out: HashMap<SessionId, Vec<(Snapshot, usize)>> = HashMap::new();
+        for o in s.take_outgoing() {
+            if o.channel != Channel::Datagram {
+                continue;
+            }
+            let frame =
+                decode_frame(&o.frame, Channel::Datagram, Direction::ServerToClient).unwrap();
+            let snap = frame.decode::<Snapshot>().unwrap();
+            out.entry(o.session)
+                .or_default()
+                .push((snap, o.frame.len()));
+        }
+        out
+    }
+
+    fn bytes(parts: &[(Snapshot, usize)]) -> usize {
+        parts.iter().map(|(_, n)| n).sum()
+    }
+
+    /// The server sends a delta against the newest acked tick it still
+    /// keeps, and a full snapshot without one: never acked, base expired, or
+    /// acked tick no longer in its history. Memory stays bounded meanwhile.
+    #[test]
+    fn deltas_follow_acks_and_fall_back_to_full() {
+        let now = Instant::now();
+        let mut s = server(8, 64);
+        let ids: Vec<SessionId> = (0..4).map(|_| join(&mut s, now)).collect();
+        let (a, b) = (ids[0], ids[1]);
+        let first = tick_snaps(&mut s);
+        assert!(first[&a].iter().all(|(p, _)| p.base_tick.is_none()));
+        let t = first[&a][0].0.server_tick;
+        assert_eq!(
+            s.receive(a, Channel::Datagram, &ack_bytes(t), now),
+            ReceiveOutcome::Accepted
+        );
+
+        let next = tick_snaps(&mut s);
+        let delta = &next[&a];
+        assert!(delta.iter().all(|(p, _)| p.base_tick == Some(t)));
+        assert!(next[&b].iter().all(|(p, _)| p.base_tick.is_none()));
+        // Nothing moved: the delta carries only the own entity.
+        assert!(
+            delta
+                .iter()
+                .all(|(p, _)| p.entities.is_empty() && p.moved.is_empty() && p.removed.is_empty())
+        );
+        assert!(bytes(delta) < bytes(&first[&a]), "delta is smaller");
+        assert!(s.delta_snapshots() >= 1);
+
+        // No further acks: the base ages out of the history, then full.
+        let mut last = next;
+        for _ in 0..Snapshot::MAX_BASE_AGE + 2 {
+            last = tick_snaps(&mut s);
+            for id in [a, b] {
+                assert!(s.session(id).unwrap().sent_views_len() <= 32);
+            }
+        }
+        assert!(last[&a].iter().all(|(p, _)| p.base_tick.is_none()));
+
+        // An ack for a tick the server no longer keeps: full snapshot.
+        assert_eq!(
+            s.receive(b, Channel::Datagram, &ack_bytes(t), now),
+            ReceiveOutcome::Accepted
+        );
+        let after = tick_snaps(&mut s);
+        assert!(after[&b].iter().all(|(p, _)| p.base_tick.is_none()));
+    }
+
+    /// A client acking with delay while 20 % of the parts get lost, entities
+    /// move, leave and join, ends with exactly the server's state.
+    #[test]
+    fn client_follows_deltas_under_loss_and_churn() {
+        let mut now = Instant::now();
+        let mut s = server(16, 64);
+        let mut ids: Vec<SessionId> = (0..6).map(|_| join(&mut s, now)).collect();
+        let observer = ids[0];
+        let mut client = SnapshotBuffer::new(SnapshotBuffer::DELTA_CAPACITY);
+        let mut acks: VecDeque<(u32, SnapshotAck)> = VecDeque::new();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut deltas_used = 0;
+        let steps = 150u32;
+        for step in 0..steps {
+            let lossy = step < steps - 5;
+            if lossy {
+                for id in &ids[1..] {
+                    if rand() % 3 == 0
+                        && let Some(e) = s.session(*id).and_then(|x| x.entity)
+                    {
+                        #[allow(clippy::cast_precision_loss)]
+                        let c = |r: u64| (r % 20_000) as f32 / 100.0 - 100.0;
+                        s.set_entity_position(e, [c(rand()), c(rand()), 0.0]);
+                    }
+                }
+                if step == 40 {
+                    s.close(ids.remove(3));
+                }
+                if step == 70 {
+                    ids.push(join(&mut s, now));
+                }
+            }
+            now += Duration::from_millis(33);
+            let snaps = tick_snaps(&mut s);
+            for (snap, _) in snaps.get(&observer).into_iter().flatten() {
+                if lossy && rand() % 5 == 0 {
+                    continue;
+                }
+                deltas_used += usize::from(snap.base_tick.is_some());
+                client.insert(snap);
+            }
+            if let Some(ack) = client.ack() {
+                acks.push_back((step + 2, ack));
+            }
+            while acks.front().is_some_and(|(due, _)| *due <= step) {
+                let (_, ack) = acks.pop_front().unwrap();
+                let outcome =
+                    s.receive(observer, Channel::Datagram, &ack_bytes(ack.last_tick), now);
+                assert_eq!(outcome, ReceiveOutcome::Accepted);
+            }
+        }
+        assert!(deltas_used > 50, "deltas in use: {deltas_used}");
+        let latest = client.latest_tick().unwrap();
+        assert!(client.is_complete(latest));
+        let got = client.sample(latest as f64);
+        let mut want = std::collections::BTreeMap::new();
+        for id in &ids {
+            let e = s.session(*id).unwrap().entity.unwrap();
+            let p = s.entity(e).unwrap().position;
+            let pos = if *id == observer {
+                p
+            } else {
+                p.map(|c| dequantize(quantize(c).unwrap()))
+            };
+            want.insert((e.index, e.generation), pos);
+        }
+        assert_eq!(got, want);
+        assert_eq!(s.session(observer).unwrap().violations, 0);
     }
 }

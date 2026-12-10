@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use sixm_movement::{MoveParams, MoveState, step};
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME};
 use sixm_proto::{
-    BoundedVec, Channel, Disconnect, EntityState, MAX_COORD, Message, PROTOCOL_VERSION, Snapshot,
-    Welcome, encode_frame,
+    BoundedVec, Channel, Disconnect, EntityState, MAX_COORD, Message, PROTOCOL_VERSION,
+    QuantEntity, Snapshot, Welcome, encode_frame, quantize,
 };
 
 use crate::aoi::SpatialGrid;
@@ -24,6 +24,11 @@ use crate::validation::{Rejection, validate};
 
 /// Upper bound on live entities. 🧪
 pub const DEFAULT_MAX_ENTITIES: u32 = 4096;
+
+/// Entities in one session's snapshot (own included); the nearest are kept
+/// when more are in range. Worst-case encoding stays below
+/// `Snapshot::MAX_PARTS` datagrams. 🧪
+pub const MAX_VISIBLE: usize = 768;
 /// Tick-time samples kept for percentiles (≈ 10 s at 30 Hz).
 pub const TICK_WINDOW: usize = 300;
 
@@ -332,6 +337,8 @@ impl Server {
                 position: e.position,
             })
             .collect();
+        // Quantized once per tick, not once per viewer (protocol v6).
+        let all_q: Vec<Option<[i32; 3]>> = all.iter().map(|s| quantize_point(s.position)).collect();
         let radius = self.cfg.aoi_radius_m;
         let grid = SpatialGrid::build(all.iter().map(|s| s.position), radius);
         let mut candidates = Vec::new();
@@ -340,7 +347,7 @@ impl Server {
                 continue;
             };
             grid.candidates(center, &mut candidates);
-            let (states, truncated) =
+            let (view, truncated) =
                 select_visible(&all, candidates.iter().copied(), center, own, radius);
             if truncated {
                 self.snapshot_truncations = self.snapshot_truncations.saturating_add(1);
@@ -350,7 +357,24 @@ impl Server {
                 s.last_sent_tick = Some(self.tick);
                 last_input = s.last_processed_input;
             }
-            for frame in encode_snapshot(self.tick, last_input, &states) {
+            let is_own = |i: &usize| {
+                all.get(*i).is_some_and(|s| {
+                    s.entity_index == own.index && s.entity_generation == own.generation
+                })
+            };
+            let (own_state, others) = match view.split_first() {
+                Some((first, rest)) if is_own(first) => (all.get(*first).copied(), rest),
+                _ => (None, view.as_slice()),
+            };
+            let Some(origin) = quantize_point(center) else {
+                continue;
+            };
+            let quantized = others.iter().filter_map(|i| {
+                let s = all.get(*i)?;
+                let q = (*all_q.get(*i)?)?;
+                Some((s.entity_index, s.entity_generation, q))
+            });
+            for frame in encode_snapshot(self.tick, last_input, origin, own_state, quantized) {
                 self.outgoing.push(Outbound {
                     session,
                     channel: Channel::Datagram,
@@ -528,35 +552,37 @@ fn push_frame<M: Message>(out: &mut Vec<Outbound>, session: SessionId, channel: 
     }
 }
 
-/// A session's view: the own entity first, then candidates (indices into
-/// `all`, any order) within `radius` of `center`. If more than one snapshot
-/// can carry, the nearest are kept (ties at the cut-off in any order) and
-/// the own entity always stays. Order after the first entry is unspecified.
-/// Returns whether entities were cut off.
+/// A session's view as indices into `all`: the own entity first, then
+/// candidates (indices, any order) within `radius` of `center`. If more than
+/// one snapshot can carry, the nearest are kept (ties at the cut-off in any
+/// order) and the own entity always stays. Order after the first entry is
+/// unspecified. Returns whether entities were cut off.
 fn select_visible(
     all: &[EntityState],
     candidates: impl Iterator<Item = usize>,
     center: [f32; 3],
     own: EntityId,
     radius: f32,
-) -> (Vec<EntityState>, bool) {
+) -> (Vec<usize>, bool) {
     let radius_sq = f64::from(radius).powi(2);
-    let max_entities = Snapshot::MAX_ENTITIES.saturating_mul(usize::from(Snapshot::MAX_PARTS));
     let is_own =
         |s: &EntityState| s.entity_index == own.index && s.entity_generation == own.generation;
-    let mut own_state = None;
-    let mut others: Vec<(f64, EntityState)> = Vec::new();
-    for s in candidates.filter_map(|i| all.get(i)) {
+    let mut own_index = None;
+    let mut others: Vec<(f64, usize)> = Vec::new();
+    for i in candidates {
+        let Some(s) = all.get(i) else {
+            continue;
+        };
         if is_own(s) {
-            own_state = Some(*s);
+            own_index = Some(i);
             continue;
         }
         let d = distance_sq(center, s.position);
         if d <= radius_sq {
-            others.push((d, *s));
+            others.push((d, i));
         }
     }
-    let room = max_entities.saturating_sub(usize::from(own_state.is_some()));
+    let room = MAX_VISIBLE.saturating_sub(usize::from(own_index.is_some()));
     let truncated = others.len() > room;
     if truncated {
         // O(n) partition instead of a full sort.
@@ -564,8 +590,8 @@ fn select_visible(
         others.truncate(room);
     }
     let mut view = Vec::with_capacity(others.len().saturating_add(1));
-    view.extend(own_state);
-    view.extend(others.into_iter().map(|(_, s)| s));
+    view.extend(own_index);
+    view.extend(others.into_iter().map(|(_, i)| i));
     (view, truncated)
 }
 
@@ -577,23 +603,62 @@ fn distance_sq(a: [f32; 3], b: [f32; 3]) -> f64 {
 }
 
 /// Splits one session's snapshot into datagram-sized parts (at least one,
-/// so an empty view still advances the client's clock).
+/// so an empty view still advances the client's clock). The own entity
+/// travels exactly in part 0; the others (index, generation, absolute
+/// quantized position) go relative to `origin`, packed by their real
+/// encoded size.
 fn encode_snapshot(
     tick: u64,
     last_processed_input: Option<u32>,
-    states: &[EntityState],
+    origin: [i32; 3],
+    own: Option<EntityState>,
+    others: impl Iterator<Item = (u32, u32, [i32; 3])>,
 ) -> Vec<Vec<u8>> {
-    let chunks: Vec<&[EntityState]> = if states.is_empty() {
-        vec![&[]]
-    } else {
-        states.chunks(Snapshot::MAX_ENTITIES).collect()
-    };
-    let Ok(part_count) = u8::try_from(chunks.len()) else {
+    // Pack greedily by encoded size.
+    let budget = Snapshot::MAX_PAYLOAD.saturating_sub(Snapshot::MAX_HEADER);
+    let mut parts: Vec<Vec<QuantEntity>> = vec![Vec::new()];
+    let mut used = 0usize;
+    for (entity_index, entity_generation, q) in others {
+        let offset = [
+            q[0].checked_sub(origin[0]),
+            q[1].checked_sub(origin[1]),
+            q[2].checked_sub(origin[2]),
+        ];
+        let [Some(dx), Some(dy), Some(dz)] = offset else {
+            continue;
+        };
+        let e = QuantEntity {
+            entity_index,
+            entity_generation,
+            offset: [dx, dy, dz],
+        };
+        let size = quant_entity_size(&e);
+        let full = parts.last().is_none_or(|p| {
+            p.len() >= Snapshot::MAX_ENTITIES || used.saturating_add(size) > budget
+        });
+        if full {
+            parts.push(Vec::new());
+            used = 0;
+        }
+        if let Some(part) = parts.last_mut() {
+            part.push(e);
+            used = used.saturating_add(size);
+        }
+    }
+    // The first part may be empty only when there are no others at all.
+    if parts.len() > 1 && parts.first().is_some_and(Vec::is_empty) {
+        parts.remove(0);
+    }
+    if parts.len() > usize::from(Snapshot::MAX_PARTS) {
+        // Unreachable with MAX_VISIBLE worst-case entities; drop the rest.
+        parts.truncate(usize::from(Snapshot::MAX_PARTS));
+    }
+    let Ok(part_count) = u8::try_from(parts.len()) else {
         return Vec::new();
     };
-    let mut frames = Vec::with_capacity(chunks.len());
-    for (part, chunk) in (0u8..).zip(chunks) {
-        let Ok(entities) = BoundedVec::try_from(chunk.to_vec()) else {
+    let mut frames = Vec::with_capacity(parts.len());
+    for (part, entities) in (0u8..).zip(parts) {
+        let Ok(entities) = BoundedVec::try_from(entities) else {
             continue;
         };
         let msg = Snapshot {
@@ -601,6 +666,8 @@ fn encode_snapshot(
             part,
             part_count,
             last_processed_input,
+            origin,
+            own: if part == 0 { own } else { None },
             entities,
         };
         let mut buf = vec![0u8; MAX_DATAGRAM_FRAME];
@@ -613,6 +680,27 @@ fn encode_snapshot(
         }
     }
     frames
+}
+
+fn quantize_point(p: [f32; 3]) -> Option<[i32; 3]> {
+    let [x, y, z] = p;
+    Some([quantize(x)?, quantize(y)?, quantize(z)?])
+}
+
+/// Exact postcard size of a `QuantEntity` (varints; zigzag for offsets).
+fn quant_entity_size(e: &QuantEntity) -> usize {
+    /// 1 byte per started 7 bits (at least one).
+    fn varint_len(v: u64) -> usize {
+        let bits = 64u32.saturating_sub(v.leading_zeros()).max(1);
+        bits.div_ceil(7) as usize
+    }
+    let zigzag = |v: i32| u64::from((v.cast_unsigned() << 1) ^ (v >> 31).cast_unsigned());
+    varint_len(u64::from(e.entity_index))
+        + varint_len(u64::from(e.entity_generation))
+        + e.offset
+            .iter()
+            .map(|v| varint_len(zigzag(*v)))
+            .sum::<usize>()
 }
 
 /// Applies one validated command. The only place commands change the world.
@@ -693,6 +781,81 @@ mod tests {
         keys
     }
 
+    #[test]
+    fn quant_entity_size_matches_postcard() {
+        for v in [
+            0,
+            1,
+            -1,
+            63,
+            -64,
+            64,
+            8191,
+            -8192,
+            8192,
+            1 << 20,
+            i32::MAX,
+            i32::MIN,
+        ] {
+            for idx in [0u32, 127, 128, u32::MAX] {
+                let e = QuantEntity {
+                    entity_index: idx,
+                    entity_generation: idx / 3,
+                    offset: [v, v / -2, v / 7],
+                };
+                let encoded = postcard::to_allocvec(&e).unwrap();
+                assert_eq!(quant_entity_size(&e), encoded.len(), "{e:?}");
+            }
+        }
+    }
+
+    /// Parts never exceed the datagram, stay within MAX_PARTS for the
+    /// largest view, and carry every entity once with the own entity exact.
+    #[test]
+    fn snapshot_parts_carry_everything_within_limits() {
+        use sixm_proto::{Channel, Direction, decode_frame};
+        for (n, spread) in [(0u32, 0.0f32), (1, 10.0), (300, 300.0), (767, 2_000_000.0)] {
+            let all = world(n + 1, spread, 9);
+            let (own, others) = all.split_first().unwrap();
+            let origin = quantize_point(own.position).unwrap();
+            let quantized = others.iter().map(|s| {
+                (
+                    s.entity_index,
+                    s.entity_generation,
+                    quantize_point(s.position).unwrap(),
+                )
+            });
+            let frames = encode_snapshot(42, Some(5), origin, Some(*own), quantized);
+            assert!(!frames.is_empty());
+            assert!(
+                frames.len() <= usize::from(Snapshot::MAX_PARTS),
+                "{}",
+                frames.len()
+            );
+            let mut seen = Vec::new();
+            for (i, f) in frames.iter().enumerate() {
+                assert!(f.len() <= MAX_DATAGRAM_FRAME);
+                let snap = decode_frame(f, Channel::Datagram, Direction::ServerToClient)
+                    .unwrap()
+                    .decode::<Snapshot>()
+                    .unwrap();
+                assert_eq!(usize::from(snap.part), i);
+                assert_eq!(usize::from(snap.part_count), frames.len());
+                assert_eq!(snap.own.is_some(), i == 0);
+                seen.extend(snap.states());
+            }
+            assert_eq!(seen.first(), Some(own), "own entity exact and first");
+            assert_eq!(seen.len(), all.len());
+            for (got, want) in seen.iter().skip(1).zip(others) {
+                assert_eq!(got.entity_index, want.entity_index);
+                for (g, w) in got.position.iter().zip(want.position) {
+                    // Half a quantization step, plus f32 rounding far out.
+                    assert!((g - w).abs() <= 0.004 + w.abs() * 1e-7, "{g} vs {w}");
+                }
+            }
+        }
+    }
+
     /// The grid must give the same view as the full scan: same entities,
     /// own entity first, same truncation, independent of candidate order.
     #[test]
@@ -723,9 +886,24 @@ mod tests {
                 };
                 let center = own_state.position;
                 grid.candidates(center, &mut candidates);
-                let fast = select_visible(&all, candidates.iter().copied(), center, own, radius);
-                let full = select_visible(&all, 0..all.len(), center, own, radius);
-                let reversed = select_visible(&all, (0..all.len()).rev(), center, own, radius);
+                let states = |(view, cut): (Vec<usize>, bool)| {
+                    (view.iter().map(|i| all[*i]).collect::<Vec<_>>(), cut)
+                };
+                let fast = states(select_visible(
+                    &all,
+                    candidates.iter().copied(),
+                    center,
+                    own,
+                    radius,
+                ));
+                let full = states(select_visible(&all, 0..all.len(), center, own, radius));
+                let reversed = states(select_visible(
+                    &all,
+                    (0..all.len()).rev(),
+                    center,
+                    own,
+                    radius,
+                ));
                 for (name, view) in [("grid", &fast), ("reversed", &reversed)] {
                     assert_eq!(view.1, full.1, "{name}: truncation");
                     assert_eq!(view.0.first(), full.0.first(), "{name}: own first");

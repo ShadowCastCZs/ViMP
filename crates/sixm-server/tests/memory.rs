@@ -81,9 +81,8 @@ fn handshake_snapshots_ack_and_shutdown_without_quic() {
     assert!(snap.server_tick >= welcome.server_tick);
     let own = (welcome.entity_index, welcome.entity_generation);
     assert_eq!(
-        snap.entities
-            .as_slice()
-            .first()
+        snap.states()
+            .next()
             .map(|e| (e.entity_index, e.entity_generation)),
         Some(own)
     );
@@ -170,9 +169,7 @@ fn client_close_ends_session() {
 /// Entity keys of the next snapshot part.
 fn snapshot_keys(c: &MemoryClient) -> Vec<(u32, u32)> {
     let snap: Snapshot = decode(Channel::Datagram, &next_frame(c, Channel::Datagram));
-    snap.entities
-        .as_slice()
-        .iter()
+    snap.states()
         .map(|e| (e.entity_index, e.entity_generation))
         .collect()
 }

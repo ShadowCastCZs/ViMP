@@ -25,8 +25,9 @@ pub use bounded::{BoundedString, BoundedVec};
 pub use error::ProtoError;
 pub use frame::{Channel, Direction, Frame, Message, decode_frame, encode_frame};
 pub use messages::{
-    Disconnect, DisconnectCode, EntityState, Hello, InputCmd, MAX_COORD, MessageType, PlayerInput,
-    Snapshot, SnapshotAck, Welcome, peek_hello_version,
+    Disconnect, DisconnectCode, EntityState, Hello, InputCmd, MAX_COORD, MAX_QUANT, MessageType,
+    PlayerInput, QUANT_PER_M, QuantEntity, Snapshot, SnapshotAck, Welcome, dequantize,
+    peek_hello_version, quantize,
 };
 
 /// Wire protocol version, exchanged in [`Hello`]. Bump on any change of the
@@ -34,4 +35,5 @@ pub use messages::{
 /// v1: `Hello`. v2: `Hello.auth_token`, `Welcome`, `Disconnect`.
 /// v3: `Snapshot` (datagram). v4: `SnapshotAck` (datagram).
 /// v5: `PlayerInput` (datagram), `Snapshot.last_processed_input`.
-pub const PROTOCOL_VERSION: u16 = 5;
+/// v6: `Snapshot.origin`, `Snapshot.own`, quantized `QuantEntity`.
+pub const PROTOCOL_VERSION: u16 = 6;

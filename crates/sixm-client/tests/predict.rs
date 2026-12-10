@@ -324,7 +324,7 @@ fn datagrams_are_valid_and_sequenced() {
 }
 
 #[test]
-fn reconciles_from_a_snapshot_part_with_the_own_entity() {
+fn reconciles_only_from_the_exact_own_entity() {
     let mut c = Predictor::new(params(), Smoothing::default());
     c.tick(MoveInput::idle()).unwrap();
     let own = (7, 2);
@@ -333,25 +333,25 @@ fn reconciles_from_a_snapshot_part_with_the_own_entity() {
         entity_generation: key.1,
         position: [x, 0.0, 0.0],
     };
-    let snap = |tick, entities: Vec<EntityState>| Snapshot {
+    let snap = |tick, own: Option<EntityState>| Snapshot {
         server_tick: tick,
         part: 0,
         part_count: 1,
         last_processed_input: Some(0),
-        entities: BoundedVec::try_from(entities).unwrap(),
+        origin: [0; 3],
+        own,
+        entities: BoundedVec::default(),
     };
-    // A part without the own entity (or an old generation) is not used.
+    // No own entity, or one of an old generation: not used.
+    assert_eq!(c.reconcile_snapshot(&snap(1, None), own), None);
     assert_eq!(
-        c.reconcile_snapshot(
-            &snap(1, vec![entity((7, 1), 9.0), entity((3, 1), 5.0)]),
-            own
-        ),
+        c.reconcile_snapshot(&snap(2, Some(entity((7, 1), 9.0))), own),
         None
     );
     assert!(
-        c.reconcile_snapshot(&snap(2, vec![entity(own, 4.0), entity((3, 1), 5.0)]), own)
+        c.reconcile_snapshot(&snap(3, Some(entity(own, 4.123_457))), own)
             .is_some()
     );
-    assert_eq!(c.predicted_position(), Some([4.0, 0.0, 0.0]));
+    assert_eq!(c.predicted_position(), Some([4.123_457, 0.0, 0.0]), "exact");
     assert_eq!(c.unconfirmed(), 0);
 }

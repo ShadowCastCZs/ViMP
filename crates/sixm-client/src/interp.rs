@@ -28,7 +28,8 @@ pub enum InsertOutcome {
 #[derive(Debug, Clone)]
 struct Entry {
     tick: u64,
-    parts_seen: u16,
+    /// One bit per part (`Snapshot::MAX_PARTS` <= 32).
+    parts_seen: u32,
     /// From the first part received; parts that disagree are ignored.
     part_count: u8,
     entities: BTreeMap<EntityKey, [f32; 3]>,
@@ -74,7 +75,7 @@ impl SnapshotBuffer {
         {
             return InsertOutcome::Stale;
         }
-        let bit = 1u16.checked_shl(u32::from(snap.part)).unwrap_or(0);
+        let bit = 1u32.checked_shl(u32::from(snap.part)).unwrap_or(0);
         let pos = self.entries.partition_point(|e| e.tick < snap.server_tick);
         let entry = match self.entries.get_mut(pos) {
             Some(e) if e.tick == snap.server_tick => e,
@@ -98,7 +99,7 @@ impl SnapshotBuffer {
             return InsertOutcome::Duplicate;
         }
         entry.parts_seen |= bit;
-        for s in snap.entities.as_slice() {
+        for s in snap.states() {
             entry
                 .entities
                 .insert((s.entity_index, s.entity_generation), s.position);
@@ -177,9 +178,9 @@ impl SnapshotBuffer {
 
 impl Entry {
     fn complete(&self) -> bool {
-        let all = 1u16
+        let all = 1u32
             .checked_shl(u32::from(self.part_count))
-            .map_or(u16::MAX, |b| b.wrapping_sub(1));
+            .map_or(u32::MAX, |b| b.wrapping_sub(1));
         self.part_count > 0 && self.parts_seen & all == all
     }
 }
@@ -268,15 +269,15 @@ impl Interpolator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sixm_proto::{BoundedVec, EntityState};
+    use sixm_proto::{BoundedVec, QuantEntity, quantize};
 
     fn snap(tick: u64, part: u8, parts: u8, ents: &[(u32, f32)]) -> Snapshot {
-        let entities: Vec<EntityState> = ents
+        let entities: Vec<QuantEntity> = ents
             .iter()
-            .map(|&(i, x)| EntityState {
+            .map(|&(i, x)| QuantEntity {
                 entity_index: i,
                 entity_generation: 0,
-                position: [x, 0.0, 0.0],
+                offset: [quantize(x).unwrap(), 0, 0],
             })
             .collect();
         Snapshot {
@@ -284,6 +285,8 @@ mod tests {
             part,
             part_count: parts,
             last_processed_input: None,
+            origin: [0; 3],
+            own: None,
             entities: BoundedVec::try_from(entities).unwrap(),
         }
     }
@@ -437,10 +440,12 @@ mod tests {
                 r.max_interp_err,
                 r.max_step
             );
-            // Linear motion is reproduced exactly between received snapshots,
-            // and it never jumps backwards (asserted inside `simulate`).
+            // Linear motion is reproduced between received snapshots up to
+            // half a quantization step (protocol v6), and it never jumps
+            // backwards (asserted inside `simulate`).
+            let half_step = 0.5 / sixm_proto::QUANT_PER_M + 1e-5;
             assert!(
-                r.max_interp_err < 1e-3,
+                r.max_interp_err < half_step,
                 "delay {delay}: err {}",
                 r.max_interp_err
             );

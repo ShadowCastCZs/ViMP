@@ -584,6 +584,8 @@ mod tests {
             part: 0,
             part_count: 1,
             last_processed_input: None,
+            origin: [0; 3],
+            own: None,
             entities: sixm_proto::BoundedVec::default(),
         };
         let mut good = [0u8; 64];

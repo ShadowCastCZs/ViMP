@@ -1,48 +1,134 @@
-//! Snapshot message (protocol v3): size limit, field validation, direction.
+//! Snapshot message (protocol v6): exact own entity, quantized others,
+//! size limit, field validation, direction.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use sixm_proto::frame::MAX_DATAGRAM_FRAME;
 use sixm_proto::{
-    BoundedVec, Channel, Direction, EntityState, MAX_COORD, MessageType, ProtoError, Snapshot,
-    decode_frame, encode_frame,
+    BoundedVec, Channel, Direction, EntityState, MAX_COORD, MAX_QUANT, MessageType, ProtoError,
+    QUANT_PER_M, QuantEntity, Snapshot, decode_frame, dequantize, encode_frame, quantize,
 };
 
-fn state(i: u32, pos: [f32; 3]) -> EntityState {
+fn own(pos: [f32; 3]) -> EntityState {
     EntityState {
-        entity_index: i,
-        entity_generation: i,
+        entity_index: 7,
+        entity_generation: 3,
         position: pos,
     }
 }
 
-fn snapshot(n: usize) -> Snapshot {
-    let entities = (0..n)
-        .map(|i| state(u32::MAX - i as u32, [-MAX_COORD, MAX_COORD, 0.5]))
-        .collect::<Vec<_>>();
+fn quant(i: u32, offset: [i32; 3]) -> QuantEntity {
+    QuantEntity {
+        entity_index: i,
+        entity_generation: i,
+        offset,
+    }
+}
+
+fn snapshot(entities: Vec<QuantEntity>) -> Snapshot {
     Snapshot {
         server_tick: u64::MAX,
         part: 0,
         part_count: 1,
         last_processed_input: Some(u32::MAX),
+        origin: [0; 3],
+        own: Some(own([-MAX_COORD, MAX_COORD, 0.5])),
         entities: BoundedVec::try_from(entities).unwrap(),
     }
 }
 
+fn roundtrip(msg: &Snapshot) -> Result<Snapshot, ProtoError> {
+    let mut buf = [0u8; 4096];
+    let n = encode_frame(msg, &mut buf)?;
+    decode_frame(&buf[..n], Channel::Datagram, Direction::ServerToClient)?.decode::<Snapshot>()
+}
+
+/// Raw payload as a hostile server could send it (no encoder checks).
+fn raw(fields: &impl serde::Serialize) -> Vec<u8> {
+    let mut bytes = vec![MessageType::Snapshot as u8];
+    bytes.extend(postcard::to_allocvec(fields).unwrap());
+    bytes
+}
+
+fn decode_raw(bytes: &[u8]) -> Result<Snapshot, ProtoError> {
+    decode_frame(bytes, Channel::Datagram, Direction::ServerToClient)?.decode::<Snapshot>()
+}
+
 #[test]
-fn full_snapshot_fits_one_datagram() {
-    let msg = snapshot(Snapshot::MAX_ENTITIES);
-    let mut buf = [0u8; 2048];
+fn quantization_is_bounded_and_precise() {
+    let step = 1.0 / QUANT_PER_M as f32;
+    for v in [0.0f32, 0.001, -0.004, 1.5, -149.99, 12_345.678, -999_999.9] {
+        let q = quantize(v).unwrap();
+        assert!(
+            (dequantize(q) - v).abs() <= step / 2.0 + v.abs() * f32::EPSILON,
+            "{v}"
+        );
+    }
+    assert_eq!(quantize(MAX_COORD), Some(MAX_QUANT));
+    assert_eq!(quantize(-MAX_COORD), Some(-MAX_QUANT));
+    for bad in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        MAX_COORD * 1.01,
+        f32::MAX,
+    ] {
+        assert_eq!(quantize(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn states_give_exact_own_and_dequantized_others() {
+    let mut msg = snapshot(vec![quant(1, [128, -256, 64])]);
+    msg.origin = [quantize(100.0).unwrap(), 0, 0];
+    msg.own = Some(own([100.123_45, 0.0, 0.0]));
+    let states: Vec<_> = roundtrip(&msg).unwrap().states().collect();
+    assert_eq!(states[0], own([100.123_45, 0.0, 0.0]), "own bit-exact");
+    assert_eq!(states[1].position, [101.0, -2.0, 0.5]);
+    assert_eq!(states.len(), 2);
+}
+
+#[test]
+fn a_full_part_fits_one_datagram() {
+    // Worst-case varints for every entity, as many as the header leaves room.
+    let room = (Snapshot::MAX_PAYLOAD - Snapshot::MAX_HEADER) / QuantEntity::MAX_ENCODED;
+    let worst: Vec<_> = (0..room)
+        .map(|i| QuantEntity {
+            entity_index: u32::MAX - i as u32,
+            entity_generation: u32::MAX,
+            // 5-byte zigzag varints that still land exactly on -MAX_COORD.
+            offset: [-2 * MAX_QUANT; 3],
+        })
+        .collect();
+    let mut msg = snapshot(worst);
+    msg.origin = [MAX_QUANT; 3];
+    let msg = roundtrip(&msg).unwrap();
+    let mut buf = [0u8; 4096];
     let n = encode_frame(&msg, &mut buf).unwrap();
     assert!(n <= MAX_DATAGRAM_FRAME, "{n} B");
-    assert!(n - 1 <= Snapshot::MAX_PAYLOAD);
-    let frame = decode_frame(&buf[..n], Channel::Datagram, Direction::ServerToClient).unwrap();
-    assert_eq!(frame.decode::<Snapshot>().unwrap(), msg);
+    // Typical nearby entities are far smaller than the old 22 B.
+    let near = snapshot(vec![quant(300, [5000, -7000, 100]); 48]);
+    let n48 = encode_frame(&near, &mut buf).unwrap();
+    assert!(n48 < 48 * 12, "{n48} B for 48 nearby entities");
+}
+
+#[test]
+fn oversized_part_is_refused_by_the_encoder() {
+    let worst = vec![
+        QuantEntity {
+            entity_index: u32::MAX,
+            entity_generation: u32::MAX,
+            offset: [-1_000_000; 3],
+        };
+        Snapshot::MAX_ENTITIES
+    ];
+    let mut buf = [0u8; 8192];
+    assert!(encode_frame(&snapshot(worst), &mut buf).is_err());
 }
 
 #[test]
 fn snapshot_only_on_datagram_from_server() {
     let mut buf = [0u8; 2048];
-    let n = encode_frame(&snapshot(1), &mut buf).unwrap();
+    let n = encode_frame(&snapshot(vec![quant(1, [0; 3])]), &mut buf).unwrap();
     assert!(matches!(
         decode_frame(&buf[..n], Channel::Stream, Direction::ServerToClient),
         Err(ProtoError::WrongChannel { .. })
@@ -54,31 +140,63 @@ fn snapshot_only_on_datagram_from_server() {
 }
 
 #[test]
-fn rejects_non_finite_and_out_of_range_positions() {
+fn rejects_bad_own_entity() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, MAX_COORD * 2.0] {
-        let mut msg = snapshot(1);
-        msg.entities = BoundedVec::try_from(vec![state(1, [0.0, bad, 0.0])]).unwrap();
-        let mut buf = [0u8; 256];
+        let mut msg = snapshot(vec![]);
+        msg.own = Some(own([0.0, bad, 0.0]));
+        assert_eq!(roundtrip(&msg), Err(ProtoError::InvalidField("position")));
+        // The same bytes from a hostile server fail on decode.
+        let bytes = raw(&(
+            1u64,
+            0u8,
+            1u8,
+            None::<u32>,
+            [0i32; 3],
+            Some((1u32, 1u32, [0.0f32, bad, 0.0])),
+            Vec::<(u32, u32, [i32; 3])>::new(),
+        ));
         assert_eq!(
-            encode_frame(&msg, &mut buf),
+            decode_raw(&bytes),
             Err(ProtoError::InvalidField("position"))
         );
-        // Same bytes from a hostile server are rejected on decode.
-        let mut bytes = vec![MessageType::Snapshot as u8];
-        bytes.extend(
-            postcard::to_allocvec(&(
-                1u64,
-                0u8,
-                1u8,
-                None::<u32>,
-                vec![(1u32, 1u32, [0.0f32, bad, 0.0])],
-            ))
-            .unwrap(),
-        );
-        let frame = decode_frame(&bytes, Channel::Datagram, Direction::ServerToClient).unwrap();
+    }
+    // Own entity only in part 0.
+    let mut msg = snapshot(vec![]);
+    msg.part = 1;
+    msg.part_count = 2;
+    assert_eq!(roundtrip(&msg), Err(ProtoError::InvalidField("own")));
+}
+
+#[test]
+fn rejects_out_of_range_origin_and_offsets() {
+    let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+    for origin in [[MAX_QUANT + 1, 0, 0], [0, i32::MIN, 0], [0, 0, i32::MAX]] {
+        let bytes = raw(&(1u64, 0u8, 1u8, None::<u32>, origin, None::<()>, &none));
         assert_eq!(
-            frame.decode::<Snapshot>(),
-            Err(ProtoError::InvalidField("position"))
+            decode_raw(&bytes),
+            Err(ProtoError::InvalidField("origin")),
+            "{origin:?}"
+        );
+    }
+    for (origin, offset) in [
+        ([MAX_QUANT, 0, 0], [1, 0, 0]),        // just past the world
+        ([MAX_QUANT, 0, 0], [i32::MAX, 0, 0]), // i32 overflow
+        ([-MAX_QUANT, 0, 0], [i32::MIN, 0, 0]),
+        ([0, 0, 0], [0, 0, MAX_QUANT + 1]),
+    ] {
+        let bytes = raw(&(
+            1u64,
+            0u8,
+            1u8,
+            None::<u32>,
+            origin,
+            None::<()>,
+            vec![(1u32, 1u32, offset)],
+        ));
+        assert_eq!(
+            decode_raw(&bytes),
+            Err(ProtoError::InvalidField("offset")),
+            "{origin:?} + {offset:?}"
         );
     }
 }
@@ -89,7 +207,8 @@ fn rejects_bad_parts() {
         let msg = Snapshot {
             part,
             part_count: count,
-            ..snapshot(0)
+            own: None,
+            ..snapshot(vec![])
         };
         let mut buf = [0u8; 64];
         assert!(matches!(
@@ -101,16 +220,13 @@ fn rejects_bad_parts() {
 
 #[test]
 fn rejects_too_many_entities() {
-    let mut bytes = vec![MessageType::Snapshot as u8];
-    let many = vec![(1u32, 1u32, [0.0f32; 3]); Snapshot::MAX_ENTITIES + 1];
-    bytes.extend(postcard::to_allocvec(&(1u64, 0u8, 1u8, None::<u32>, many)).unwrap());
-    // Small entities fit the byte limit, so the element bound must catch it.
-    let frame = decode_frame(&bytes, Channel::Datagram, Direction::ServerToClient).unwrap();
-    assert_eq!(frame.decode::<Snapshot>(), Err(ProtoError::Malformed));
+    // Tiny entities fit the byte limit, so the element bound must catch it.
+    let many = vec![(1u32, 1u32, [0i32; 3]); Snapshot::MAX_ENTITIES + 1];
+    let bytes = raw(&(1u64, 0u8, 1u8, None::<u32>, [0i32; 3], None::<()>, many));
+    assert!(bytes.len() <= MAX_DATAGRAM_FRAME);
+    assert_eq!(decode_raw(&bytes), Err(ProtoError::Malformed));
     // A short payload that *declares* many entities fails without allocating.
-    let mut lying = vec![MessageType::Snapshot as u8];
-    lying.extend(postcard::to_allocvec(&(1u64, 0u8, 1u8, None::<u32>)).unwrap());
-    lying.push(0x7F); // declares 127 entities, none follow
-    let frame = decode_frame(&lying, Channel::Datagram, Direction::ServerToClient).unwrap();
-    assert_eq!(frame.decode::<Snapshot>(), Err(ProtoError::Malformed));
+    let mut lying = raw(&(1u64, 0u8, 1u8, None::<u32>, [0i32; 3], None::<()>));
+    lying.extend_from_slice(&[0xC8, 0x01]); // declares 200 entities, none follow
+    assert_eq!(decode_raw(&lying), Err(ProtoError::Malformed));
 }

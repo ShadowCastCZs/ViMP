@@ -186,15 +186,14 @@ impl Predictor {
         Reconciled::Applied { error_m, snapped }
     }
 
-    /// [`Self::reconcile`] from a received snapshot part, if it contains the
-    /// own entity (the server puts it first in part 0). `None` = not in this
-    /// part.
+    /// [`Self::reconcile`] from a received snapshot part, if it carries the
+    /// exact own entity (`Snapshot::own`, part 0 only). Quantized entries are
+    /// never used here: reconciliation needs the server's exact position.
+    /// `None` = not in this part.
     pub fn reconcile_snapshot(&mut self, snap: &Snapshot, own: EntityKey) -> Option<Reconciled> {
         let state = snap
-            .entities
-            .as_slice()
-            .iter()
-            .find(|e| (e.entity_index, e.entity_generation) == own)?;
+            .own
+            .filter(|e| (e.entity_index, e.entity_generation) == own)?;
         Some(self.reconcile(snap.server_tick, state.position, snap.last_processed_input))
     }
 

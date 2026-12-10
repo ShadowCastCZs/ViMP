@@ -209,11 +209,54 @@ impl EntityState {
     }
 }
 
+/// Positions of other entities travel quantized: this many units per metre
+/// (7.8 mm steps). 🧪 (ROADMAP › Rozhodnutí: kvantizace).
+pub const QUANT_PER_M: f64 = 128.0;
+/// Largest absolute quantized coordinate (±[`MAX_COORD`]).
+pub const MAX_QUANT: i32 = 128_000_000;
+
+/// Quantizes a world coordinate; `None` if not finite or beyond
+/// ±[`MAX_COORD`].
+#[allow(clippy::cast_possible_truncation)] // bounded by MAX_QUANT
+pub fn quantize(v: f32) -> Option<i32> {
+    if !v.is_finite() || v.abs() > MAX_COORD {
+        return None;
+    }
+    let q = (f64::from(v) * QUANT_PER_M).round();
+    // |q| <= MAX_QUANT here, so the cast is exact.
+    Some(q as i32)
+}
+
+/// Inverse of [`quantize`] (to the nearest `f32`).
+#[allow(clippy::cast_possible_truncation)] // f64 -> f32 rounding is intended
+pub fn dequantize(q: i32) -> f32 {
+    (f64::from(q) / QUANT_PER_M) as f32
+}
+
+/// Another entity in a snapshot: position quantized relative to the
+/// snapshot's `origin` (varints: nearby entities take few bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantEntity {
+    pub entity_index: u32,
+    pub entity_generation: u32,
+    /// Offset from `Snapshot::origin` in 1/[`QUANT_PER_M`] m.
+    pub offset: [i32; 3],
+}
+
+impl QuantEntity {
+    /// u32 (5) + u32 (5) + 3 × i32 zigzag varint (5).
+    pub const MAX_ENCODED: usize = 5 + 5 + 3 * 5;
+}
+
 /// Server → client, unreliable datagram: authoritative state at one tick.
 ///
 /// A tick's snapshot may be split into `part_count` datagrams so each stays
-/// within [`crate::frame::MAX_DATAGRAM_FRAME`]; any part may be lost. Full
-/// state for now (ADR-0002 phase 1); deltas against acks come in M5.
+/// within [`crate::frame::MAX_DATAGRAM_FRAME`]; any part may be lost.
+///
+/// The receiver's own entity travels exactly (`own`, in part 0) because the
+/// client reconciles its prediction from it bit for bit; all other entities
+/// are quantized relative to `origin` (protocol v6). Full state for now;
+/// deltas against acks follow (Úloha 4, krok 3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub server_tick: u64,
@@ -223,18 +266,56 @@ pub struct Snapshot {
     /// receiving session (in every part, since any part may be lost); the
     /// client reconciles its prediction from here. `None` before the first.
     pub last_processed_input: Option<u32>,
-    pub entities: BoundedVec<EntityState, { Snapshot::MAX_ENTITIES }>,
+    /// Quantized reference point (the receiver's position) for `entities`.
+    pub origin: [i32; 3],
+    /// The receiver's own entity, exact; only in part 0.
+    pub own: Option<EntityState>,
+    pub entities: BoundedVec<QuantEntity, { Snapshot::MAX_ENTITIES }>,
 }
 
 impl Snapshot {
-    /// Entities per datagram.
-    pub const MAX_ENTITIES: usize = 48;
-    /// Datagrams per tick, so at most 768 entities per snapshot. 🧪
-    pub const MAX_PARTS: u8 = 16;
-    /// u64 (10) + u8 (1) + u8 (1) + Option<u32> (1 + 5) + length varint (1)
-    /// + entities.
-    pub const MAX_PAYLOAD: usize =
-        10 + 1 + 1 + 6 + 1 + Self::MAX_ENTITIES * EntityState::MAX_ENCODED;
+    /// Upper bound of entities per datagram (allocation bound); the real
+    /// number is limited by the datagram size. 🧪
+    pub const MAX_ENTITIES: usize = 128;
+    /// Datagrams per tick. 🧪
+    pub const MAX_PARTS: u8 = 32;
+    /// Whatever fits one datagram; every field is bounded on its own.
+    pub const MAX_PAYLOAD: usize = crate::frame::MAX_DATAGRAM_FRAME - crate::frame::TYPE_BYTE;
+    /// Fixed part of the encoding: u64 (10) + u8 (1) + u8 (1) + Option<u32>
+    /// (6) + origin 3 × i32 (15) + Option<EntityState> (1 + 22) + length (2).
+    pub const MAX_HEADER: usize = 10 + 1 + 1 + 6 + 15 + 1 + EntityState::MAX_ENCODED + 2;
+
+    /// Absolute quantized position of an entity; `None` if out of range.
+    /// Integer only (cheap enough for validation of every entity).
+    pub fn quantized_of(&self, e: &QuantEntity) -> Option<[i32; 3]> {
+        let [ox, oy, oz] = self.origin;
+        let [dx, dy, dz] = e.offset;
+        let abs = |o: i32, d: i32| {
+            let q = o.checked_add(d)?;
+            (q.checked_abs()? <= MAX_QUANT).then_some(q)
+        };
+        Some([abs(ox, dx)?, abs(oy, dy)?, abs(oz, dz)?])
+    }
+
+    /// Absolute position of a quantized entity; `None` if out of range.
+    pub fn position_of(&self, e: &QuantEntity) -> Option<[f32; 3]> {
+        self.quantized_of(e).map(|q| q.map(dequantize))
+    }
+
+    /// Every entity of this part with its position: `own` first (exact),
+    /// then the quantized ones. Invalid entries never decode (see
+    /// `validate`), so nothing is skipped silently.
+    pub fn states(&self) -> impl Iterator<Item = EntityState> + '_ {
+        self.own
+            .into_iter()
+            .chain(self.entities.as_slice().iter().filter_map(|e| {
+                Some(EntityState {
+                    entity_index: e.entity_index,
+                    entity_generation: e.entity_generation,
+                    position: self.position_of(e)?,
+                })
+            }))
+    }
 }
 
 impl Message for Snapshot {
@@ -247,10 +328,25 @@ impl Message for Snapshot {
         if self.part >= self.part_count {
             return Err(ProtoError::InvalidField("part"));
         }
-        self.entities
-            .as_slice()
+        if self.own.is_some() && self.part != 0 {
+            return Err(ProtoError::InvalidField("own"));
+        }
+        if let Some(own) = &self.own {
+            own.validate()?;
+        }
+        if self
+            .origin
             .iter()
-            .try_for_each(EntityState::validate)
+            .any(|c| c.checked_abs().is_none_or(|a| a > MAX_QUANT))
+        {
+            return Err(ProtoError::InvalidField("origin"));
+        }
+        for e in self.entities.as_slice() {
+            if self.quantized_of(e).is_none() {
+                return Err(ProtoError::InvalidField("offset"));
+            }
+        }
+        Ok(())
     }
 }
 

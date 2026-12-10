@@ -282,10 +282,13 @@ fn snapshot_splits_into_datagram_parts() {
     use sixm_proto::frame::MAX_DATAGRAM_FRAME;
     use sixm_proto::{Direction, Snapshot, decode_frame};
 
+    // More players than one part holds (`Snapshot::MAX_ENTITIES`), all in
+    // one point so each quantized entry is tiny: the count cap splits.
+    const PLAYERS: usize = 150;
     let now = Instant::now();
-    let mut s = server(64, 64);
+    let mut s = server(PLAYERS as u16, PLAYERS as u32);
     let mut ids = Vec::new();
-    for _ in 0..6 {
+    while ids.len() < PLAYERS {
         for _ in 0..10 {
             ids.push(join(&mut s, now));
         }
@@ -302,7 +305,7 @@ fn snapshot_splits_into_datagram_parts() {
         let frame = decode_frame(&o.frame, Channel::Datagram, Direction::ServerToClient).unwrap();
         parts.push(frame.decode::<Snapshot>().unwrap());
     }
-    assert_eq!(parts.len(), 2, "60 entities / 48 per part");
+    assert_eq!(parts.len(), 2, "150 entities / 128 per part");
     assert!(
         parts
             .iter()
@@ -310,18 +313,15 @@ fn snapshot_splits_into_datagram_parts() {
     );
     let mut keys: Vec<_> = parts
         .iter()
-        .flat_map(|p| {
-            p.entities
-                .as_slice()
-                .iter()
-                .map(|e| (e.entity_index, e.entity_generation))
-        })
+        .flat_map(|p| p.states().map(|e| (e.entity_index, e.entity_generation)))
         .collect();
     keys.sort_unstable();
     keys.dedup();
-    assert_eq!(keys.len(), 60);
+    assert_eq!(keys.len(), PLAYERS);
+    // Own entity exact in part 0 only.
+    assert!(parts[0].own.is_some() && parts[1].own.is_none());
     // Every active session gets the same number of parts.
-    assert_eq!(out.len(), 60 * 2);
+    assert_eq!(out.len(), PLAYERS * 2);
     assert_eq!(s.snapshot_truncations(), 0);
 }
 
@@ -366,12 +366,9 @@ mod aoi {
             let frame =
                 decode_frame(&o.frame, Channel::Datagram, Direction::ServerToClient).unwrap();
             let snap = frame.decode::<Snapshot>().unwrap();
-            out.entry(o.session).or_default().extend(
-                snap.entities
-                    .as_slice()
-                    .iter()
-                    .map(|e| (e.entity_index, e.entity_generation)),
-            );
+            out.entry(o.session)
+                .or_default()
+                .extend(snap.states().map(|e| (e.entity_index, e.entity_generation)));
         }
         out
     }
@@ -430,7 +427,7 @@ mod aoi {
     /// then the nearest ones; the truncation is counted.
     #[test]
     fn crowded_view_keeps_nearest() {
-        let max = Snapshot::MAX_ENTITIES * usize::from(Snapshot::MAX_PARTS);
+        let max = sixm_server::server::MAX_VISIBLE;
         let n = max + 32;
         let mut s = aoi_server(1024, 10_000.0);
         let ids = join_many(&mut s, n);
@@ -841,7 +838,7 @@ mod player_input {
         .unwrap();
         assert_eq!(snap.last_processed_input, Some(0));
         // The snapshot shows the position after that input.
-        let own = snap.entities.as_slice()[0].position;
+        let own = snap.own.unwrap().position;
         assert_eq!(own, own_position(&s, id));
         assert!(own[0] > 0.0);
     }

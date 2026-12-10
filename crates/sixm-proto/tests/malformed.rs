@@ -6,8 +6,8 @@
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME, StreamBuffer};
 use sixm_proto::{
     BoundedString, BoundedVec, Channel, Direction, Disconnect, DisconnectCode, EntityState, Hello,
-    InputCmd, MAX_COORD, Message, MessageType, PlayerInput, ProtoError, Snapshot, SnapshotAck,
-    Welcome, decode_frame, encode_frame,
+    InputCmd, MAX_COORD, MAX_QUANT, Message, MessageType, PlayerInput, ProtoError, QuantEntity,
+    Snapshot, SnapshotAck, Welcome, decode_frame, encode_frame,
 };
 
 /// Decodes `bytes` as whatever type the header names; mirrors the fuzz target.
@@ -51,16 +51,23 @@ fn samples() -> Vec<(Vec<u8>, Channel, Direction)> {
     };
     let snapshot = Snapshot {
         server_tick: u64::MAX,
-        part: 15,
-        part_count: 16,
+        part: 0,
+        part_count: 32,
         last_processed_input: Some(u32::MAX),
+        origin: [MAX_QUANT, -MAX_QUANT, 0],
+        own: Some(EntityState {
+            entity_index: u32::MAX,
+            entity_generation: u32::MAX,
+            position: [MAX_COORD, -MAX_COORD, 0.5],
+        }),
         entities: BoundedVec::try_from(vec![
-            EntityState {
+            QuantEntity {
                 entity_index: u32::MAX,
                 entity_generation: u32::MAX,
-                position: [MAX_COORD, -MAX_COORD, 0.5],
+                offset: [-2 * MAX_QUANT, 2 * MAX_QUANT, -12_345],
             };
-            Snapshot::MAX_ENTITIES
+            (Snapshot::MAX_PAYLOAD - Snapshot::MAX_HEADER)
+                / QuantEntity::MAX_ENCODED
         ])
         .unwrap(),
     };

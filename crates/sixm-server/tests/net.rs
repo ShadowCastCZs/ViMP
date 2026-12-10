@@ -251,12 +251,9 @@ async fn next_full_snapshot(raw: &mut RawConnection) -> (u64, Vec<(u32, u32)>) {
         let (snap, _) = raw.recv_snapshot(&mut rejected).await.unwrap();
         let entry = parts.entry(snap.server_tick).or_default();
         entry.0 += 1;
-        entry.1.extend(
-            snap.entities
-                .as_slice()
-                .iter()
-                .map(|e| (e.entity_index, e.entity_generation)),
-        );
+        entry
+            .1
+            .extend(snap.states().map(|e| (e.entity_index, e.entity_generation)));
         if entry.0 == snap.part_count {
             assert_eq!(rejected, 0);
             let mut keys = entry.1.clone();

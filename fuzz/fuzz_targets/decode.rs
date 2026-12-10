@@ -22,7 +22,9 @@ fn decode_any(bytes: &[u8], channel: Channel, from: Direction) {
         }
         MessageType::Welcome => frame.decode::<Welcome>().map(drop),
         MessageType::Disconnect => frame.decode::<Disconnect>().map(drop),
-        MessageType::Snapshot => frame.decode::<Snapshot>().map(drop),
+        MessageType::Snapshot => frame
+            .decode::<Snapshot>()
+            .map(|snap| snap.states().for_each(drop)),
         MessageType::SnapshotAck => frame.decode::<SnapshotAck>().map(drop),
         MessageType::PlayerInput => frame
             .decode::<PlayerInput>()

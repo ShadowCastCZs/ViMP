@@ -1,7 +1,7 @@
 # STATUS.md – 6M
 (max ~30 řádků; staré sbal do jedné řádky)
 
-**Aktualizováno:** 9. 12. 2026
+**Aktualizováno:** 10. 12. 2026
 
 - **Milník:** M0–M3 – **Úloha 1 hotová** (kroky 0–7)
 - **Dříve:** dokumenty v0.4, prostředí agenta, git (GitHub ShadowCastCZs/ViMP, SHA-256), ADR-0001/0002; krok 1 = workspace, lints, CI, `sixm-proto`; krok 2 = `EntityRegistry`, session (omezená fronta, rate limit, handshake timeout, limit rozpracovaných handshaků), centrální validace, tick loop.
@@ -16,7 +16,8 @@
 - **Úloha 2, krok 1 (ack snapshotů):** protokol v4 `SnapshotAck` (datagram, `last_tick` + 32bitová historie, max 15 B); server přijme jen ack na tick, který session poslal, vlastní rate limit 40/s; přeházené a opakované acky neškodí; klientský `SnapshotBuffer::ack()`, `send_ack`; metriky `ack_lag` a `datagram_drops`. Živě 64 klientů: ack lag 1 tick (loopback), 4–7 ticků při RTT ~110 ms; upload +0,35 kB/s. **Nalezeno a opraveno:** při 5 % ztrátě server odpojoval platné klienty (dávky acků po zotavení QUIC přes obecný rate limit) → datagramy nad limitem se jen zahazují
 - **Úloha 2, krok 2 (rozhraní `Transport`):** server `ServerTransport` (`poll`/`send`/`close`, bez blokování, omezené fronty), tick vlákno generické v `runner::TickThread`, QUIC jako `QuicServerTransport`; paměťový transport a 4 testy celého tick vlákna bez QUIC; klient `ClientTransport` + `ClientSession<T>` (+ 4 testy se skriptovaným transportem). Výkon beze změny (64 klientů: tick p99 120 µs, down 3,8 kB/s, up 1,4 kB/s)
 - **Úloha 2, krok 3 (reconnect a timeout, brána M2):** klient opakuje i handshake, který vypršel nebo se přerušil (`ClientError::is_transient`, `RetryPolicy`: 8 pokusů, 50 ms → max 2 s + jitter); auth, verze a plný server jsou konečné. Testy: reconnect = nová session a stará entita zmizí (paměťový transport), klient se ztracenou sítí bez QUIC close zmizí po idle timeoutu a připojí se znovu, retry po timeoutu přes přerušitelný relay. Proxy 20 % ztráta, RTT ~100 ms, 64 klientů, 3 běhy: připojeno 64/64/63 (dřív 61–63), 12–15 klientů opakovalo (7–12× Overloaded, 1–5× timeout), handshake p50 1,5 s, p99 7,6–10,9 s. Jediné selhání = `ServerFull`: opuštěný pokus drží slot do idle timeoutu (viz TODO)
-- **Další krok:** Úloha 2, krok 4 (model hrozeb v1)
+- **Úloha 2, krok 4 (model hrozeb v1):** `SECURITY.md` §1 podle skutečného jádra: aktiva, 4 vrstvy hranice důvěry s limity, aktéři, 16 hrozeb s ochranou v kódu a zbytkovým rizikem (odkazy do TODO), předpoklady. Nové zjištění: plná společná fronta do ticku může odpojit poctivého klienta (H4, TODO)
+- **Další krok:** Úloha 2, krok 5 (konfigurační soubor)
 - **Benchmark AOI (profil `perf`, loopback, 64 klientů, poloměr 150 m, entity se pohybují):**
   | Rozmístění | tick p95 / p99 | down UDP na klienta průměr / max | z toho data |
   |---|---|---|---|

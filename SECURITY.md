@@ -1,6 +1,6 @@
 # SECURITY.md – 6M (Security First)
 
-**Verze:** 0.4 · **Datum:** 9. 12. 2026
+**Verze:** 0.5 · **Datum:** 10. 12. 2026
 
 Bezpečnost je součástí jádra od prvního dne. Žádná ochrana nezaručí stoprocentní bezpečnost. Cílem je omezit cheatování, zneužití chyb, podvrhování dat a útoky na server a stabilitu ostatních hráčů.
 
@@ -9,16 +9,63 @@ Bezpečnost je součástí jádra od prvního dne. Žádná ochrana nezaručí s
 - **P1:** nutné před veřejným testem s cizími hráči.
 - **P2:** nutné před ostrým provozem nebo resources třetích stran.
 
-## 1. Model hrozeb (v1, upřesnit v M0)
-| Aktér | Co zkouší | Co chráníme |
-|---|---|---|
-| Cheatující klient | falešné vstupy/výsledky, teleport, rychlost, spam událostí, duplikace předmětů | autoritativní stav, ekonomika, férovost |
-| Externí útočník | zahlcení, malformované pakety, replay, spoofing adres | dostupnost, paměť, CPU |
-| Autor resource/pluginu | únik z sandboxu, čtení tajemství, vyčerpání zdrojů | server, data, ostatní hráči |
-| Kompromitovaný nebo zlý admin účet | privilegované akce | konfigurace, hráčská data |
-| Chyba v našem kódu | panic, přetečení, neomezená alokace | stabilita procesu |
+## 1. Model hrozeb (v1, 10. 12. 2026)
+Popisuje jádro, jak skutečně existuje po Úloze 2 (M0–M3): `sixm-proto`, `sixm-server`, `sixm-client`. `sixm-sim` a `fuzz/` jsou vývojové nástroje mimo model. Revize při každé nové zprávě, při M4 (vstupy), M8 (identita) a před poslechem mimo loopback.
 
-Aktiva: autoritativní herní stav, ekonomika a inventář, účty a tokeny, dostupnost serveru, stabilita ostatních hráčů.
+### 1.1 Aktiva
+| Aktivum | Kde žije | Dnes |
+|---|---|---|
+| Autoritativní stav světa (entity, pozice) | tick vlákno (`Server`) | klient ho nemůže měnit, žádná zpráva klient → server nenese stav |
+| Dostupnost serveru a tick loop | tick vlákno, async I/O | hlavní cíl ochran v §8 |
+| Kvalita spojení ostatních hráčů | fronty na spojení, snapshoty | jeden klient nesmí zhoršit ostatní |
+| Tajemství: TLS klíč serveru, test token | soubor (`SIXM_KEY`), env (`SIXM_DEV_TOKEN`) | nikdy v logu ani `Debug` |
+| Skrytá data (co hráč nemá vidět) | snapshoty | AOI 150 m 🧪 |
+| Ekonomika, inventář, účty, admin | – | **zatím neexistují**, model se rozšíří s nimi |
+
+### 1.2 Hranice důvěry a cesta vstupu
+Vše, co přijde z UDP socketu, je nedůvěryhodné až do centrální validace. Vrstvy v pořadí, ve kterém je paket projde:
+1. **Socket a QUIC (quinn):** retry token u každého spojení (ověření adresy proti spoofingu), max. `2 × max_clients` spojení, TLS 1.3 + ALPN `sixm` do 5 s, bez 0-RTT, limit zesílení odpovědí dle QUIC.
+2. **Úloha spojení (async):** rámec max. 4096 B (stream) / 1100 B (datagram), rate limit 120/s + burst 60 na spojení a kanál, společná fronta do tick vlákna 4096 rámců. Stream nad limitem nebo plná fronta = zavření spojení; datagram nad limitem se zahodí.
+3. **Tick vlákno, centrální validace (`validation.rs`):** stav session (`Hello` jen jednou a jako první, `SnapshotAck` jen v `Active`), směr a kanál typu, bounded dekódování, rate limit session 60/s + burst 30 pro všechny zprávy, `SnapshotAck` navíc max. 40/s, inbox 64; po 9. porušení odpojení, chybná verze nebo token odpojí hned. Neznámé = odmítnuto.
+4. **Svět:** mění ho jen tick podle validovaných příkazů. Dnes klient svět neovlivňuje vůbec (kromě vzniku a zániku vlastní entity spojením a odpojením).
+
+Výstup: fronta 64 rámců na spojení, snapshoty se při plné frontě zahodí, `Welcome`/`Disconnect` při plné frontě = odpojení, zápis streamu max. 5 s. Tick nikdy neblokuje na síti.
+
+### 1.3 Aktéři
+| Aktér | Co zkouší | Vstupní bod dnes |
+|---|---|---|
+| Cheatující klient | falešné vstupy a výsledky, teleport, spam událostí, čtení skrytých dat | ověřené spojení s platným tokenem |
+| Externí útočník | zahlcení, malformované pakety, replay, spoofing adres, vyčerpání slotů | UDP socket bez tokenu |
+| Útočník na síťové cestě | odposlech, podvržený server, úprava paketů | mezi klientem a serverem |
+| Chyba v našem kódu nebo závislosti | panic, přetečení, neomezená alokace, zranitelnost v `quinn`/`rustls` | každý vstup |
+| Autor resource/pluginu, admin účet | únik ze sandboxu, privilegované akce | **zatím neexistuje** (resources P2, identita a role M8) |
+
+### 1.4 Hrozby, ochrany a zbytková rizika
+Testy k ochranám jsou v [`docs/security-tests.md`](docs/security-tests.md).
+
+| # | Hrozba | Ochrana v kódu | Zbytkové riziko → kde se řeší |
+|---|---|---|---|
+| H1 | Malformovaný, neúplný nebo obří paket shodí nebo zahltí server | bounded typy, max. velikost rámce i zprávy, dekódování bez alokace podle hodnoty od klienta, lints bez `unwrap`/`panic`/indexování, fuzz v CI | žádné známé |
+| H2 | Neznámý typ, opačný směr nebo zpráva v nesprávném stavu | centrální validace, odmítnutí, počítání porušení, odpojení | žádné známé |
+| H3 | Záplava zpráv jedním klientem | rate limit spojení (před tickem) i session, inbox, `commands_per_tick`; datagramy nad limitem se zahodí bez trestu (ztráta je u datagramů normální) | limity jsou společné pro všechny typy → po typech v M4 (§8 P1) |
+| H4 | Záplava z mnoha spojení zaplní společnou frontu do ticku | fronta 4096, tick zpracuje max. 4096 událostí | stream rámec poctivého klienta při plné frontě = jeho odpojení (`Overloaded`) → TODO |
+| H5 | Vyčerpání spojení a slotů (mnoho handshaků, pomalý handshake) | retry token, max. spojení, timeout QUIC handshaku a `Hello` 5 s, max. 16 rozpracovaných handshaků | **bez limitu podle IP** (jedna adresa obsadí sloty) → TODO, §8 P1; opuštěný pokus drží slot do idle timeoutu 10 s → TODO |
+| H6 | Spoofing zdrojové adresy, zesílení odpovědí | retry token před alokací spojení, QUIC limit zesílení | volumetrický DDoS řeší hosting (§8 P2) |
+| H7 | Replay a úprava paketů | TLS 1.3 (AEAD), bez 0-RTT, čísla paketů QUIC | test token je statický sdílený klíč: kdo ho zná, připojí se → jen `dev-insecure`, nahradí M8 |
+| H8 | Podvržený server, odposlech | klient důvěřuje jen jednomu připnutému certifikátu, ALPN | ruční distribuce dev certifikátu, bez rotace → před veřejným testem (P1) |
+| H9 | Obejití autentizace | release build zná jen `DenyAll`; `dev-insecure` v release = chyba kompilace; token 16–64 tisknutelných znaků, porovnání bez předčasného konce | binárka profilu `perf` s `dev-insecure` nesmí na veřejný server → TODO; reálná identita M8 |
+| H10 | Klient podvrhuje stav nebo výsledky | neexistuje zpráva, kterou by klient stav měnil; `SnapshotAck` jen na tick, který server této session poslal, a ovlivňuje jen metriky | až vstupy (M4) a delty podle acku (M5): znovu validovat, ack nesmí ovlivnit cizí session |
+| H11 | Čtení skrytých dat (ESP) | snapshot pro každou session zvlášť, jen entity v AOI 150 m | uvnitř poloměru se posílá vše, bez zákrytu → M5+ |
+| H12 | Pomalý nebo nečtoucí klient zdrží server | omezené výstupní fronty, zahazování snapshotů, timeout zápisu 5 s | regresní test timeoutu zápisu chybí → TODO |
+| H13 | Vyhladovění ticku | stropy událostí a příkazů na tick | lifecycle události (připojení/odpojení) bez stropu na tick, ale omezené počtem spojení; `connect` O(n) → TODO |
+| H14 | Únik tajemství | `Debug` bez tokenu a klíče, tajemství jen ze souboru/env | log každého odmítnutí na úrovni `debug` není omezený (zahlcení logu) → TODO, §13 P1 |
+| H15 | Zranitelná závislost | `cargo deny` + `cargo audit` v CI (i pro `fuzz/Cargo.lock`), zamčené verze | `ring` je v rustls označen za zastaralý → rozhodnutí v ROADMAP |
+| H16 | Trest nevinných porušení | ztráta a přeházení datagramů se netrestá; porušení jen za chyby, které poctivý klient nedělá | počet porušení nikdy neklesá → skórování v čase, §6 P1, TODO |
+
+### 1.5 Předpoklady
+- Server poslouchá jen na loopbacku (`ConfigError::NonLoopbackBind`), dokud nejsou hotové P0 a P1 z tabulky výše.
+- OS, hosting a soubor s TLS klíčem jsou důvěryhodné. Klientský počítač není.
+- Čísla limitů jsou 🧪 hypotézy (`ARCHITECTURE.md`), ověří M7.
 
 ## 2. Principy
 Nikdy nedůvěřovat klientovi · deny by default · fail closed · vše omezené (velikost, frekvence, fronty, paměť) · nejmenší oprávnění · bezpečné výchozí konfigurace.

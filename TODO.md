@@ -1,11 +1,12 @@
 # TODO.md – 6M
 (max ~30 řádků; hotové smaž nebo sbal)
 
-## Teď (Úloha 2: kroky 4–5 v ROADMAP)
+## Teď (Úloha 2: krok 5 v ROADMAP)
 - [ ] Opuštěný pokus o handshake (klient to vzdal, jeho close se ztratil) drží slot do idle timeoutu (10 s) → u plného serveru `ServerFull`. Řešení: převzetí session podle identity hráče (až bude identita) nebo kratší timeout pro neaktivní spojení
 - [ ] M7: zátěžový test přes skutečnou síť (úzké hrdlo, burst ztráty, Linux server) – co spike neověřil
 - [ ] M5: grid místo O(n²) průchodu AOI; delty + kvantizace (64 klientů v jednom bodě = 28,5 kB/s > 20 kB/s)
 - [ ] Profil `perf` + `dev-insecure` není release, ale binárka s test tokenem nesmí na veřejný server (SECURITY §3)
+- [ ] Plná společná fronta do ticku (4096) odpojí poctivého klienta při jeho stream rámci (SECURITY §1 H4): férový podíl na spojení nebo zahodit jen rámce nejhlučnějších spojení
 - [ ] Rate limit nových spojení podle IP a ochrana proti opakovanému handshaku (SECURITY §8, P1); lifecycle události se v ticku zpracují bez stropu
 - [ ] Regresní test timeoutu zápisu (klient nečte stream) – snapshoty jdou datagramy, stream nese jen `Welcome`/`Disconnect`, zatím nejde vyvolat
 - [ ] Rozhodnout crypto backend `ring` vs. `aws-lc-rs` (ROADMAP › Rozhodnutí)
@@ -13,7 +14,6 @@
 - [ ] Porušení session nikdy neubývají ani v čase → nahradit skórováním v čase (SECURITY §6, P1)
 - [ ] `connect` počítá rozpracované handshaky průchodem všech session (O(n), n ≤ max_clients) – při růstu limitu držet čítač
 - [ ] Konfigurační soubor (zatím jen env) – `AGENTS.md` › Konvence
-- [ ] Model hrozeb v1 (`SECURITY.md` §1 upřesnit)
 - [ ] Ověřit v Claude Code: názvy modelů, `model:` a `allowed-tools` ve skillech, syntaxe hooků
 
 ## Dev zkratky k odstranění (SECURITY §3)

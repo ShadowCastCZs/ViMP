@@ -90,7 +90,7 @@ Doplnit, co branám a výstupům M0–M3 chybí:
 1. ✅ **Ack snapshotů (M3):** zpráva klient → server s potvrzením posledního přijatého ticku; limit, validace, rate limit, negativní testy (skill `new-message`). Základ pro delty v M5. Změna protokolu → nejsilnější model.
 2. ✅ **Rozhraní `Transport` (M0, ADR-0001):** QUIC za traitem v serveru i klientovi, tick a validace na něm nezávisí.
 3. ✅ **Reconnect a timeout (brána M2):** test opětovného připojení (nová session, stará entita zanikne), klient opakuje handshake i po timeoutu s backoffem; měření přes proxy při 20 % ztrátě.
-4. **Model hrozeb v1 (M0):** `SECURITY.md` §1 podle skutečného jádra.
+4. ✅ **Model hrozeb v1 (M0):** `SECURITY.md` §1 podle skutečného jádra.
 5. **Konfigurační soubor (M0, `AGENTS.md` › Konvence):** soubor + env, bezpečné výchozí hodnoty, validace (pokud zbude čas).
 
 Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.

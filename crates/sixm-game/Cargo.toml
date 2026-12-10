@@ -10,6 +10,12 @@ publish.workspace = true
 # cdylib: the DLL LarpCity loads from its mods folder; rlib: tests.
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+sixm-proto.workspace = true
+sixm-client.workspace = true
+rustls-pki-types.workspace = true
+tokio.workspace = true
+
 # Only the game-facing FFI needs unsafe (ROADMAP › Rozhodnutí: unsafe v
 # sixm-game); everything else is safe and testable on any platform.
 [target.'cfg(windows)'.dependencies]

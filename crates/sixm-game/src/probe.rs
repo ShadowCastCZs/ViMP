@@ -19,6 +19,18 @@ pub trait Game {
     fn call(&mut self, id: u64, args: &[u64]) -> Option<Cells>;
     /// The local player's ped (2 cells), via the hooked handler's original.
     fn player_ped(&mut self) -> Option<[u64; 2]>;
+    /// Calls a native whose argument cell `out_at` is a pointer to a
+    /// 2-cell entity (in: `inout`, out: what the native wrote).
+    fn call_out(
+        &mut self,
+        id: u64,
+        args: &[u64],
+        out_at: usize,
+        inout: [u64; 2],
+    ) -> Option<(Cells, [u64; 2])> {
+        let _ = (id, args, out_at, inout);
+        None
+    }
 }
 
 fn lo_f32(cell: u64) -> f32 {

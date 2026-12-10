@@ -745,6 +745,10 @@ name = "sixm-game"
 version = "0.1.0"
 dependencies = [
  "retour",
+ "rustls-pki-types",
+ "sixm-client",
+ "sixm-proto",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

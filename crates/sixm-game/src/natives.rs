@@ -36,6 +36,49 @@ pub const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
 /// `SET_ENTITY_HEALTH(e, i, e, b, b)` ("verified-medium").
 pub const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
 
+// Puppets (other players shown on game characters) and own correction.
+// Shapes from the same table; "corroborated" unless noted.
+
+/// `GET_CLOSEST_PED(v, radius: f, b, b, out: a, b, b, b, b) -> b`; `a` is a
+/// pointer to a 2-cell entity the native writes.
+pub const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
+/// `SET_ENTITY_AS_MISSION_ENTITY(e, b, b)`: the game keeps the entity.
+pub const SET_ENTITY_AS_MISSION_ENTITY: u64 = 0xF7D1_A791_23E6_3D77;
+/// `SET_ENTITY_COORDS_NO_OFFSET(e, v, b, b, b, f)`.
+pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E2_5C7A_DC65_CCAE;
+/// `CLEAR_PED_TASKS_IMMEDIATELY(e, b, b)`.
+pub const CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834C_DF67_555C_B075;
+/// `SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, b)`: no reactions to the world.
+pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
+/// `SET_ENTITY_INVINCIBLE(e, b)` ("verified-medium").
+pub const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
+/// `SET_PED_CAN_RAGDOLL(e, b)`.
+pub const SET_PED_CAN_RAGDOLL: u64 = 0xA95A_B1D5_4ED7_C88F;
+/// `SET_PED_AS_NO_LONGER_NEEDED(a)`: pointer to the entity; gives it back.
+pub const SET_PED_AS_NO_LONGER_NEEDED: u64 = 0xC9AB_631C_DA6A_22BD;
+/// `IS_ENTITY_DEAD(e) -> b`.
+pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
+/// `IS_PED_IN_ANY_VEHICLE(e, b, b, b) -> b`.
+pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
+
+/// Needed for multiplayer (puppets, own correction); without them the
+/// adapter stays a probe.
+pub const SYNC: [(&str, u64); 10] = [
+    ("GET_CLOSEST_PED", GET_CLOSEST_PED),
+    ("SET_ENTITY_AS_MISSION_ENTITY", SET_ENTITY_AS_MISSION_ENTITY),
+    ("SET_ENTITY_COORDS_NO_OFFSET", SET_ENTITY_COORDS_NO_OFFSET),
+    ("CLEAR_PED_TASKS_IMMEDIATELY", CLEAR_PED_TASKS_IMMEDIATELY),
+    (
+        "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS",
+        SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
+    ),
+    ("SET_ENTITY_INVINCIBLE", SET_ENTITY_INVINCIBLE),
+    ("SET_PED_CAN_RAGDOLL", SET_PED_CAN_RAGDOLL),
+    ("SET_PED_AS_NO_LONGER_NEEDED", SET_PED_AS_NO_LONGER_NEEDED),
+    ("IS_ENTITY_DEAD", IS_ENTITY_DEAD),
+    ("IS_PED_IN_ANY_VEHICLE", IS_PED_IN_ANY_VEHICLE),
+];
+
 /// Everything the probe binds; all must be found for it to run.
 pub const PROBE: [(&str, u64); 11] = [
     ("PLAYER_PED_ID", PLAYER_PED_ID),

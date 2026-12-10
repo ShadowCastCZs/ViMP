@@ -90,6 +90,9 @@ pub struct Server {
     delta_snapshots: u64,
     /// Entity changes deferred by the byte budget, since start.
     deferred_changes: u64,
+    /// `PlayerState`s refused while their session was already diverged
+    /// (one violation per incident).
+    state_drops: u64,
     /// Longest a deferred change had been outdated, in ticks, since the
     /// last [`Server::take_max_deferred_age`].
     max_deferred_age: u64,
@@ -124,6 +127,7 @@ impl Server {
             snapshot_truncations: 0,
             delta_snapshots: 0,
             deferred_changes: 0,
+            state_drops: 0,
             max_deferred_age: 0,
             datagram_drops: 0,
             input_overflows: 0,
@@ -258,7 +262,13 @@ impl Server {
                     break;
                 };
                 if let Command::State(state) = &cmd {
-                    if !accept_state(&mut self.world, session, state, ctx, &self.limits) {
+                    if accept_state(&mut self.world, session, state, ctx, &self.limits) {
+                        session.state_diverged = false;
+                    } else if session.state_diverged {
+                        // Same incident: the client has not corrected yet.
+                        self.state_drops = self.state_drops.saturating_add(1);
+                    } else {
+                        session.state_diverged = true;
                         self.rejections = self.rejections.saturating_add(1);
                         let score = session.add_violation(now);
                         tracing::debug!(session = %session.id, "player state rejected: impossible movement");
@@ -580,6 +590,11 @@ impl Server {
     /// Session snapshots sent as deltas (the rest were full).
     pub fn delta_snapshots(&self) -> u64 {
         self.delta_snapshots
+    }
+
+    /// `PlayerState`s refused while their session was already diverged.
+    pub fn state_drops(&self) -> u64 {
+        self.state_drops
     }
 
     /// Entity changes deferred by the byte budget since start.

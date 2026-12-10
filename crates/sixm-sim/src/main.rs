@@ -27,8 +27,9 @@ fn main() -> ExitCode {
         Some("devcert") => devcert(args.get(1).map_or("dev-certs", String::as_str)),
         Some("clients") => clients(args.get(1), args.get(2)),
         Some("proxy") => proxy_cmd(args.get(1), args.get(2)),
+        Some("follow") => follow(args.get(1)),
         _ => Err(
-            "usage: sixm-sim devcert [DIR] | sixm-sim clients N [ADDR] | sixm-sim proxy LISTEN UPSTREAM"
+            "usage: sixm-sim devcert [DIR] | sixm-sim clients N [ADDR] | sixm-sim proxy LISTEN UPSTREAM | sixm-sim follow [ADDR]"
                 .to_owned(),
         ),
     };
@@ -79,14 +80,9 @@ fn devcert(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> {
-    let count: usize = count
-        .ok_or("missing N")?
-        .parse()
-        .map_err(|_| "N must be a number")?;
-    if !(1..=1024).contains(&count) {
-        return Err("N must be 1..=1024".into());
-    }
+/// Client settings: server address (default 127.0.0.1:7777), pinned dev
+/// certificate (`SIXM_CERT`, default `dev-certs/cert.pem`), dev token.
+fn client_config(addr: Option<&String>) -> Result<ClientConfig, String> {
     let server = addr
         .map_or("127.0.0.1:7777", String::as_str)
         .parse()
@@ -98,14 +94,145 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
     let trusted_cert =
         CertificateDer::from_pem_slice(&cert_pem).map_err(|_| "invalid certificate PEM")?;
     let auth_token = std::env::var("SIXM_DEV_TOKEN").map_err(|_| "SIXM_DEV_TOKEN not set")?;
-    let cfg = ClientConfig {
+    Ok(ClientConfig {
         server,
         server_name: "localhost".into(),
         trusted_cert,
         auth_token,
         client_build: concat!("sixm-sim ", env!("CARGO_PKG_VERSION")).into(),
         timeout: Duration::from_secs(5),
-    };
+    })
+}
+
+/// A bot for servers with client movement (`SIXM_CLIENT_MOVEMENT=true`,
+/// spike S1): reports its own character (`PlayerState`) circling 4 m around
+/// the first other player it sees (the game), within the server's speed
+/// limits. Runs `SIXM_SIM_SECONDS` (default 600).
+fn follow(addr: Option<&String>) -> Result<(), String> {
+    use sixm_proto::PlayerState;
+    let cfg = client_config(addr)?;
+    let seconds = std::env::var("SIXM_SIM_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600u64)
+        .clamp(1, 86_400);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        let mut conn = sixm_client::connect_with_retry(&cfg, &RetryPolicy::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        let own = (conn.welcome.entity_index, conn.welcome.entity_generation);
+        let rate = conn.welcome.tick_rate_hz.max(1);
+        println!("follow bot: entity {own:?}, {rate} Hz");
+        let period = Duration::from_nanos(1_000_000_000 / u64::from(rate));
+        let dt = period.as_secs_f32();
+        let end = Instant::now() + Duration::from_secs(seconds);
+        let mut buffer = sixm_client::interp::SnapshotBuffer::new(64);
+        let mut last_acked = None;
+        let mut rejected = 0u64;
+        // Start where the game player is expected (`SIXM_FOLLOW_START=x,y,z`),
+        // inside its area of interest; the first state places freely.
+        let start = std::env::var("SIXM_FOLLOW_START").ok().and_then(|v| {
+            let c: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            match c.as_slice() {
+                [x, y, z] => Some([*x, *y, *z]),
+                _ => None,
+            }
+        });
+        let mut target: Option<[f32; 3]> = start;
+        let mut pos = start.unwrap_or([0.0; 3]);
+        let mut placed = false;
+        let mut angle = 0.0f32;
+        let mut seq = 0u32;
+        let mut next = tokio::time::Instant::now();
+        let mut report = Instant::now();
+        while Instant::now() < end {
+            if tokio::time::Instant::now() >= next {
+                next += period;
+                let Some(t) = target else { continue };
+                angle = (angle + 0.5 * dt) % std::f32::consts::TAU;
+                let goal = [t[0] + 4.0 * angle.cos(), t[1] + 4.0 * angle.sin(), t[2]];
+                let d = [goal[0] - pos[0], goal[1] - pos[1], goal[2] - pos[2]];
+                let dist = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                // Within the server's limits: 10 m/s on foot, 80 in a vehicle.
+                let in_vehicle = dist > 50.0;
+                let max = if in_vehicle { 80.0 } else { 10.0 } * dt;
+                let k = if !placed || dist <= max {
+                    1.0
+                } else {
+                    max / dist
+                };
+                let step = [d[0] * k, d[1] * k, (d[2] * k).clamp(-1.5, 1.5)];
+                pos = [pos[0] + step[0], pos[1] + step[1], pos[2] + step[2]];
+                placed = true;
+                let heading = (-step[0]).atan2(step[1]).rem_euclid(std::f32::consts::TAU);
+                let msg = PlayerState {
+                    seq,
+                    position: pos,
+                    velocity: step
+                        .map(|v| (v / dt).clamp(-PlayerState::MAX_SPEED, PlayerState::MAX_SPEED)),
+                    heading,
+                    flags: if in_vehicle {
+                        PlayerState::FLAG_IN_VEHICLE
+                    } else {
+                        0
+                    },
+                };
+                seq = seq.wrapping_add(1);
+                let _ = conn.raw.send_state(&msg);
+                if report.elapsed() >= Duration::from_secs(5) {
+                    report = Instant::now();
+                    println!("bot at {pos:.1?}, following {t:.1?}, sent {seq}");
+                }
+                continue;
+            }
+            let Ok(received) =
+                tokio::time::timeout_at(next, conn.raw.recv_snapshot(&mut rejected)).await
+            else {
+                continue;
+            };
+            let (snap, _) = received.map_err(|e| e.to_string())?;
+            buffer.insert(&snap);
+            if let Some(ack) = buffer.ack()
+                && last_acked != Some(ack.last_tick)
+            {
+                let _ = conn.raw.send_ack(&ack);
+                last_acked = Some(ack.last_tick);
+            }
+            if let Some(o) = snap.own
+                && !placed
+                && start.is_none()
+            {
+                pos = o.position;
+            }
+            // The resolved state (base + delta), as the game client sees it.
+            if let Some(tick) = buffer.latest_tick()
+                && buffer.is_complete(tick)
+            {
+                #[allow(clippy::cast_precision_loss)] // ticks stay small
+                let view = buffer.sample(tick as f64);
+                if let Some(p) = view.iter().find(|(k, _)| **k != own).map(|(_, p)| *p) {
+                    target = Some(p);
+                }
+            }
+        }
+        conn.raw.close().await;
+        Ok(())
+    })
+}
+
+fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> {
+    let count: usize = count
+        .ok_or("missing N")?
+        .parse()
+        .map_err(|_| "N must be a number")?;
+    if !(1..=1024).contains(&count) {
+        return Err("N must be 1..=1024".into());
+    }
+    let cfg = client_config(addr)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

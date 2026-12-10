@@ -22,9 +22,12 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 
+use crate::config;
 use crate::natives::{self, GET_FRAME_COUNT, GET_ID_OF_THIS_THREAD, PLAYER_PED_ID};
+use crate::net::{self, LocalState, SharedState};
 use crate::pe::{self, HEADER_BYTES, Headers};
 use crate::probe::{self, Cells, Game, Probe, WriteTest};
+use crate::puppets::Puppets;
 use crate::scan::scan_natives;
 
 /// Context the game passes to every native handler: argument cells, result
@@ -64,6 +67,15 @@ struct TickState {
     last_frame: Option<i32>,
     probe: Probe,
     write_test: WriteTest,
+    /// Multiplayer: network thread state (if configured) and puppets.
+    net: Option<SharedState>,
+    sync_natives: bool,
+    puppets: Puppets,
+    /// Previous position and game time, for the reported velocity.
+    last_pos: Option<([f32; 3], i32)>,
+    corrections: u32,
+    /// Set when the once-a-second probe line was logged.
+    report_due: bool,
 }
 
 static STATE: Mutex<Option<TickState>> = Mutex::new(None);
@@ -113,7 +125,7 @@ fn setup() {
         *LOG.lock().unwrap_or_else(PoisonError::into_inner) = file.ok();
     }
     log(&format!(
-        "sixm-game {} probe v2 starting (tick per frame, write test at 15 s)",
+        "sixm-game {} starting (tick per frame; probe write test at 15 s without network)",
         env!("CARGO_PKG_VERSION")
     ));
     let deadline = Instant::now() + Duration::from_secs(600);
@@ -169,13 +181,30 @@ fn setup() {
     let Some(target) = handlers.get(&PLAYER_PED_ID).copied() else {
         return;
     };
+    let sync_missing: Vec<&str> = natives::SYNC
+        .iter()
+        .filter(|(_, id)| !handlers.contains_key(id))
+        .map(|(name, _)| *name)
+        .collect();
+    if !sync_missing.is_empty() {
+        log(&format!(
+            "missing natives {sync_missing:?}; other players will not be shown"
+        ));
+    }
     let _ = HANDLERS.set(handlers);
+    let net = start_network();
     *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(TickState {
         started: Instant::now(),
         threads: HashMap::new(),
         last_frame: None,
         probe: Probe::default(),
         write_test: WriteTest::default(),
+        net,
+        sync_natives: sync_missing.is_empty(),
+        puppets: Puppets::default(),
+        last_pos: None,
+        corrections: 0,
+        report_due: false,
     });
     // SAFETY: `target` is the start of a function found by the scan (a
     // `.pdata` entry inside `.text`), `hook` has the same signature. The
@@ -307,6 +336,30 @@ fn call_handler(addr: usize, args: &[u64]) -> Option<Cells> {
     Some([a, b, c, d])
 }
 
+/// Multiplayer if `sixm-game.cfg` is next to the DLL and `SIXM_DEV_TOKEN`
+/// is set (dev builds of the server only); otherwise probe only.
+fn start_network() -> Option<SharedState> {
+    let dir = our_path()?.parent()?.to_path_buf();
+    let path = dir.join("sixm-game.cfg");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        log("no sixm-game.cfg: probe only, no network");
+        return None;
+    };
+    let cfg = match config::parse(&text, &dir) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log(&format!("sixm-game.cfg: {err}"));
+            return None;
+        }
+    };
+    let Ok(token) = std::env::var("SIXM_DEV_TOKEN") else {
+        log("SIXM_DEV_TOKEN not set: no network");
+        return None;
+    };
+    log(&format!("network: server {}", cfg.server));
+    Some(net::start(cfg, token, |line| log(&format!("net: {line}"))))
+}
+
 struct GameThread;
 
 impl Game for GameThread {
@@ -321,6 +374,24 @@ impl Game for GameThread {
         }
         let [a, b, ..] = call_handler(original, &[])?;
         Some([a, b])
+    }
+
+    fn call_out(
+        &mut self,
+        id: u64,
+        args: &[u64],
+        out_at: usize,
+        inout: [u64; 2],
+    ) -> Option<(Cells, [u64; 2])> {
+        let addr = *HANDLERS.get()?.get(&id)?;
+        let mut entity = inout;
+        let mut cells = [0u64; MAX_ARGS];
+        cells.get_mut(..args.len())?.copy_from_slice(args);
+        // The native gets the address of `entity` (16 bytes, live for the
+        // whole call) in place of that argument.
+        *cells.get_mut(out_at)? = entity.as_mut_ptr() as u64;
+        let ret = call_handler(addr, cells.get(..args.len())?)?;
+        Some((ret, entity))
     }
 }
 
@@ -369,12 +440,83 @@ fn on_hook() {
         log(&format!(
             "{line}; ticks by os thread {by_thread:?}, script thread now {script:?}"
         ));
+        state.report_due = true;
     }
-    if now >= WRITE_TEST_AFTER
-        && let Some(sample) = sample
-    {
-        for line in state.write_test.step(&mut GameThread, sample) {
-            log(&line);
+    let Some(sample) = sample else {
+        return;
+    };
+    match state.net.clone() {
+        Some(net) => sync_tick(state, &net, sample),
+        None => {
+            if now >= WRITE_TEST_AFTER {
+                for line in state.write_test.step(&mut GameThread, sample) {
+                    log(&line);
+                }
+            }
         }
+    }
+}
+
+/// Multiplayer part of the tick: publish the own state, show the others,
+/// follow the server's corrections.
+fn sync_tick(state: &mut TickState, net: &SharedState, sample: probe::Sample) {
+    let game = &mut GameThread;
+    let position = probe::vector_xy_z(sample.coords_raw);
+    let velocity = match state.last_pos {
+        Some((prev, t)) if sample.timer_ms > t => {
+            #[allow(clippy::cast_precision_loss)] // small ms gaps
+            let dt = (sample.timer_ms - t) as f32 / 1000.0;
+            let [x0, y0, z0] = prev;
+            let [x1, y1, z1] = position;
+            [(x1 - x0) / dt, (y1 - y0) / dt, (z1 - z0) / dt]
+        }
+        _ => [0.0; 3],
+    };
+    state.last_pos = Some((position, sample.timer_ms));
+    let in_vehicle = game
+        .call(
+            natives::IS_PED_IN_ANY_VEHICLE,
+            &[sample.ped[0], sample.ped[1], 0, 0, 0],
+        )
+        .is_some_and(|c| c[0] & 0xff != 0);
+    let (remote, own_server, status, sent, snapshots) = {
+        let mut s = net::lock(net);
+        s.local = Some(LocalState {
+            position,
+            velocity,
+            heading: sample.heading,
+            in_vehicle,
+        });
+        (
+            s.remote.clone(),
+            s.own_server,
+            s.status.clone(),
+            s.sent,
+            s.snapshots,
+        )
+    };
+    if !state.sync_natives {
+        return;
+    }
+    let update = state.puppets.update(game, sample.ped, position, &remote);
+    if update.acquired + update.released + update.lost > 0 {
+        log(&format!("puppets: {update:?}, now {}", state.puppets.len()));
+    }
+    if state
+        .puppets
+        .correct_own(game, sample.ped, position, own_server)
+    {
+        state.corrections += 1;
+        log(&format!(
+            "own character put back to the server position {own_server:.2?}"
+        ));
+    }
+    if std::mem::take(&mut state.report_due) {
+        log(&format!(
+            "net {status:?}: sent {sent}, snapshots {snapshots}, others {}, puppets {}, corrections {}",
+            remote.len(),
+            state.puppets.len(),
+            state.corrections
+        ));
     }
 }

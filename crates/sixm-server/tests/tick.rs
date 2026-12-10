@@ -1546,6 +1546,35 @@ mod player_state {
         );
     }
 
+    /// A game-driven jump (cutscene, loading) keeps sending from the new
+    /// place: one violation for the incident, the rest dropped, until the
+    /// client puts its character back (adapter correction).
+    #[test]
+    fn one_violation_per_incident_until_the_client_corrects() {
+        let now = Instant::now();
+        let mut s = client_server();
+        let (id, e) = active(&mut s, now);
+        send(&mut s, id, &state_bytes(0, [0.0; 3], 0), now);
+        s.tick();
+        for seq in 1..=30u32 {
+            let x = 400.0 + seq as f32 * 0.1; // walking around far away
+            send(&mut s, id, &state_bytes(seq, [x, 0.0, 0.0], 0), now);
+            s.tick();
+        }
+        let session = s.session(id).expect("still connected");
+        assert_eq!(session.violations, 1);
+        assert!(s.state_drops() >= 29);
+        assert_eq!(s.entity(e).unwrap().position, [0.0; 3]);
+        // Corrected: back at the server's position, accepted again.
+        send(&mut s, id, &state_bytes(31, [0.2, 0.0, 0.0], 0), now);
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [0.2, 0.0, 0.0]);
+        // A new jump is a new incident.
+        send(&mut s, id, &state_bytes(32, [900.0, 0.0, 0.0], 0), now);
+        s.tick();
+        assert_eq!(s.session(id).unwrap().violations, 2);
+    }
+
     #[test]
     fn stale_states_are_dropped_and_jumps_punished() {
         let now = Instant::now();

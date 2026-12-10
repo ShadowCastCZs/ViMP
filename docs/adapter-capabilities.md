@@ -1,6 +1,6 @@
 # Schopnosti herního adaptéru (spike S1)
 
-**Stav:** rozpracováno · **Datum:** 10. 12. 2026 · **Cíl:** Xbox Series build hry 1.0.2.1 (PE timestamp 1794606036) spuštěný na PC vrstvou LarpCity v1.2.4–1.3.0 (GPL-3.0). Darner a VIctory jsou jiné vrstvy téhož druhu; netestováno.
+**Stav:** spike S1 uzavřen (prototyp synchronizace funguje) · **Datum:** 10. 12. 2026 · **Cíl:** Xbox Series build hry 1.0.2.1 (PE timestamp 1794606036) spuštěný na PC vrstvou LarpCity v1.2.4–1.3.0 (GPL-3.0). Darner a VIctory jsou jiné vrstvy téhož druhu; netestováno.
 
 ## Jak se adaptér dostane do hry
 - LarpCity sám načítá `.dll`/`.asi` ze složky `Larp\mods` (bez proxy DLL). Rozhraní pro mody nemá (žádné callbacky, natives ani vstup) – vše si adaptér zajišťuje sám.
@@ -17,7 +17,7 @@
 | Natočení | ✅ | ✅ | ✅ | `supported` | `GET`/`SET_ENTITY_HEADING` v radiánech 0–2π, zápis přečten zpět přesně |
 | Zdraví / poškození | ✅ | ✅ | ✅ | `supported` (hodnota), `unavailable` (zdroj poškození) | `GET`/`SET_ENTITY_HEALTH` ověřeno (120 → 90 → zpět); kdo a čím poškodil: natives existují (`HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY`), neověřeno |
 | Inventář / zbraně | ? | ? | ✗ | `unavailable` | 49 natives zbraní/nábojů v tabulce, nic neověřeno |
-| Vznik a zánik entit | ✗ | ✗ | ✗ | `experimental` | žádný `CREATE_PED`; vznik jen asynchronními `VI_CREATE_*_ASYNC`, výsledek drží engine (připnutí přes interní adresy enginu podle ViceHook `docs/SPAWNING.md`), model = MurmurHash3 jména; neověřeno |
+| Vznik a zánik entit | ✗ | ✗ | ✗ | `experimental` | žádný `CREATE_PED`; vznik jen asynchronními `VI_CREATE_*_ASYNC`, výsledek drží engine (připnutí přes interní adresy enginu podle ViceHook `docs/SPAWNING.md`), model = MurmurHash3 jména; neověřeno. **Náhrada ověřena:** převzetí existující postavy (`GET_CLOSEST_PED` s výstupním ukazatelem, `SET_ENTITY_AS_MISSION_ENTITY`, blokování událostí, nesmrtelnost, bez ragdollu) a vrácení hře (`SET_PED_AS_NO_LONGER_NEEDED`) |
 | NPC (stav, řízení) | ? | ? | ✗ | `unavailable` | 126 natives `TASK_*` apod., nic neověřeno |
 | Vozidla | ? | ? | ✗ | `unavailable` | 237 natives, nic neověřeno |
 | Vstup hráče | ? | ? | ✗ | `unavailable` | `IS_CONTROL_PRESSED`, `GET_CONTROL_NORMAL` v tabulce; neověřeno |
@@ -25,8 +25,15 @@
 | Čas / tick | ✅ | ? | ✅ | `supported` (čtení) | `GET_GAME_TIMER` (ms), `GET_FRAME_COUNT`; `SET_CLOCK_TIME` neověřen |
 | Perzistence | – | – | – | `unavailable` | hra offline; perzistence jen na straně serveru |
 | Síťový režim hry | ✗ | ✗ | ✗ | `unavailable` | Xbox build bez online; multiplayer jen naším jádrem |
+| **Synchronizace hráčů přes 6M** | ✅ | ✅ | ✅ | `experimental` | prototyp 2026-12-10: `sixm-game` se připojí (QUIC, dev token), posílá `PlayerState` každý snímek, server v režimu `client_movement` ověřuje; robot `sixm-sim follow` zobrazen na převzaté postavě, krouží a sleduje hráče (potvrzeno uživatelem vizuálně); po skoku při načtení 1 odmítnutí, korekce na serverovou pozici, spojení stabilní ~1 min. Chybí: animace chůze (postava se posouvá), natočení ve snapshotu (odhad ze směru pohybu), vozidla |
 
 ## Zjištění důležitá pro architekturu
-1. **Fyzika a kolize jsou jen ve hře.** Server nemá mapu, kolize ani terén, takže nemůže pohyb simulovat sám (dnešní M4 předpokládá serverovou simulaci po rovině). → otevřená otázka v `ROADMAP › Rozhodnutí`.
+1. **Fyzika a kolize jsou jen ve hře.** Server nemá mapu, kolize ani terén, takže nemůže pohyb simulovat sám. → rozhodnuto 2026-12-10: klient posílá stav postavy, server ho ověřuje (`ROADMAP › Rozhodnutí: autorita nad pohybem`).
 2. **Tick klienta je pod 30 Hz** (hra na testovacím PC ~25 fps, adaptér pokryje ~82 % snímků) – klient musí snést nepravidelný tick; server 30 Hz zůstává.
 3. **Vznik postav vyžaduje interní funkce enginu** (adresy závislé na buildu) – každý build hry = nová kalibrace.
+4. **Synchronizace funguje i bez spawnu.** Převzetí existujících postav stačí na prototyp; pro hru potřebujeme vlastní vznik postav (model, vzhled) a animaci pohybu (`TASK_*` místo teleportu) – další úloha.
+
+## Jak test zopakovat (dev)
+1. Server: `SIXM_CLIENT_MOVEMENT=true` (+ `SIXM_CERT`, `SIXM_KEY`, `SIXM_DEV_TOKEN`), profil `perf` s `dev-insecure`.
+2. Robot: `sixm-sim follow` se `SIXM_FOLLOW_START=x,y,z` u hráče (jinak je mimo AOI).
+3. Hra: `sixm_game.dll` a `sixm-game.cfg` (`server = …`, `cert = …`) v `Larp\mods`, hra spuštěná s `SIXM_DEV_TOKEN` v prostředí; log `sixm-game.log` vedle DLL.

@@ -353,6 +353,10 @@ pub struct Session {
     pub last_state_seq: Option<u32>,
     /// Tick of the last accepted `PlayerState` (movement check baseline).
     pub last_state_tick: Option<u64>,
+    /// The client's character is away from where the server keeps it (a
+    /// refused movement); further refused states are the same incident and
+    /// count once, until the client is back in line (it corrects itself).
+    pub state_diverged: bool,
     /// Sent snapshots usable as delta bases, oldest first; at most
     /// `delta_history` entries, none older than the newest ack.
     sent_views: VecDeque<SentView>,
@@ -386,6 +390,7 @@ impl Session {
             client_movement: false,
             last_state_seq: None,
             last_state_tick: None,
+            state_diverged: false,
             sent_views: VecDeque::new(),
             delta_history: limits
                 .delta_history

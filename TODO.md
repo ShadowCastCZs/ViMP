@@ -1,9 +1,9 @@
 # TODO.md – 6M
 (max ~30 řádků; hotové smaž nebo sbal)
 
-## Teď (S1 spike, ROADMAP › Rozhodnutí)
-- [ ] S1: síť v `sixm-game` (tokio + `sixm-client` mimo herní vlákno, `PlayerState` každý tick, snapshoty) a zobrazení cizí postavy – vznik postav jen async `VI_CREATE_PED_ASYNC` + interní funkce enginu (neověřeno), náhradou ovládnout existující NPC
-- [ ] S1: ověřit `SET_ENTITY_COORDS_NO_OFFSET` (přesný zápis pozice), vstup (`IS_CONTROL_PRESSED`), návrat na serverovou pozici po odmítnutí; natočení do snapshotu (protokol)
+## Teď (S1 uzavřen; další úloha podle ROADMAP)
+- [ ] Herní klient: vlastní vznik postav (`VI_CREATE_PED_ASYNC` + interní funkce enginu, model podle hráče) místo převzetí NPC; animace pohybu (`TASK_*`/blend místo teleportu); natočení ve snapshotu (protokol); vstup (`IS_CONTROL_PRESSED`); vozidla
+- [ ] Adaptér: pokrytí ticku 82 % snímků (háček jen na `PLAYER_PED_ID`) – hledat nativní funkci volanou každý snímek; korekce vrací postavu až po ~1 s
 - [ ] Pohyb klientem: první stav po připojení umístí postavu volně (spawn určí server v M8); příznak „ve vozidle“ (vyšší limit) server neověří; pohyb pod limity (speedhack, zdi) nepoznáme → statistika M7/M8
 - [ ] Testovací úprava hry: ostatní mody jsou na testovacím PC dočasně vypnuté (složka `mods-off`, postup v `OBNOVENI.txt`), vrátit po S1
 - [ ] Opuštěný pokus o handshake (klient to vzdal, jeho close se ztratil) drží slot do idle timeoutu (10 s) → u plného serveru `ServerFull`. Řešení: převzetí session podle identity hráče (až bude identita) nebo kratší timeout pro neaktivní spojení

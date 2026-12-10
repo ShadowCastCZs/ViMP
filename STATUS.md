@@ -3,7 +3,7 @@
 
 **Aktualizováno:** 10. 12. 2026
 
-- **Milník:** M0–M4 jádro – **Úlohy 1, 2 a 3 hotové**; další úloha se vybere z ROADMAP
+- **Milník:** M0–M4 jádro – **Úlohy 1, 2 a 3 hotové**. **Zvolena Úloha 4 (M5: grid, kvantizace, delty, byte budget)**, kroky v ROADMAP. **Další krok:** Úloha 4, krok 1 (spatial grid)
 - **Úloha 1 (2026-12-09):** workspace, lints, CI (fmt, clippy, test, deny, audit, fuzz), `sixm-proto` (bounded postcard), tick loop, session a centrální validace, QUIC (`quinn`, TLS 1.3, retry token, bez 0-RTT), `sixm-client`, `sixm-sim`, snapshoty v datagramech, interpolace (4 ticky 🧪), metriky (`METRICS`), AOI 150 m 🧪, `bench_world`, fuzz `decode`, mapa testů `docs/security-tests.md`. Spike transportu: QUIC potvrzen (ADR-0001)
 - **Úloha 2 (2026-12-10):** `SnapshotAck` (v4), `Transport` traity (server i klient, paměťový transport), reconnect + retry handshaku po timeoutu (`RetryPolicy`), model hrozeb v1 (`SECURITY.md` §1, H1–H16), oprava H4 (kvóta spojení ve frontě do ticku), konfigurační soubor `SIXM_CONFIG`
 - **Úloha 3 (M4, 2026-12-10):**

@@ -83,19 +83,17 @@ Herní adaptér (dle S1), resources a sandbox (P2), admin panel (RBAC, MFA, audi
 | Škálování | benchmarky 2/10/32/64 klientů |
 | Bezpečnost | fuzz dekodéru, malformované/obří pakety, replay, rate limity, oprávnění (od M2, plně do M8) |
 
-## 🎯 Aktuální úloha pro agenta: Úloha 3 (M4 – vstupy, predikce, reconciliation)
-**Úloha 3 je hotová** 2026-12-10: akceptace M4 splněna (0 korekcí bez ztráty i při 5 % ztrátě, při 20 % 0,1 % korekcí s p99 0,45 m bez skoků, upload 2,1–2,7 kB/s; čísla ve `STATUS.md`). Další úlohu vybrat podle priorit.
+## 🎯 Aktuální úloha pro agenta: Úloha 4 (M5 – grid, kvantizace, delty, byte budget)
+**Hotovo:** Úloha 1 (tenký řez M0–M3), Úloha 2 (brány M0–M3), Úloha 3 (M4: vstupy, predikce, reconciliation; akceptace ve `STATUS.md`).
 
-**Hotovo:** Úloha 1 (tenký řez M0–M3, 2026-12-09) a Úloha 2 (brány M0–M3: ack snapshotů, `Transport` trait, reconnect a retry handshaku, model hrozeb v1, konfigurační soubor, oprava H4; 2026-12-10).
+Cíl: provoz na klienta v rozpočtu i v nejhorším případě (dnes 64 klientů v jednom bodě = **28,5 kB/s** > 20 kB/s) a AOI bez průchodu všemi entitami pro každého klienta. Každý krok měří B/s a tick time před a po.
+1. **Spatial grid pro AOI:** rovnoměrná mřížka (velikost buňky odvozená od poloměru AOI), entity v buňkách aktualizované při pohybu, dotaz jen přes sousední buňky; výsledek shodný s dnešním průchodem (test proti hrubé síle), benchmark tick time pro 64 a ~2000 entit.
+2. **Kvantizace pozic (protokol v6):** pozice na drátě jako buňka + offset v pevné řádové čárce (cílová přesnost ≤ 1 cm 🧪) místo 3 × `f32`; limity a validace rozsahů, negativní testy, fuzz (skill `new-message`). Změna protokolu → nejsilnější model.
+3. **Delta snapshoty proti ack (protokol v7):** server drží pro každou session omezenou historii odeslaných stavů; posílá jen změněné, nové a zaniklé entity proti poslednímu potvrzenému ticku, bez potvrzení plný stav. Klient skládá stav z báze; neznámá báze = plný stav. Paměť na session omezená, žádná alokace podle hodnot od klienta (ack je jen výběr z historie serveru).
+4. **Byte budget a prioritní replikace:** rozpočet bajtů na klienta a tick; priorita podle vzdálenosti a doby od poslední aktualizace, vlastní entita vždy; omezená doba, po kterou entita v AOI zůstane bez aktualizace.
+5. **Měření a akceptace (`sixm-sim`):** rozmístění 1000 m / 300 m / jeden bod, 64 klientů, ztráta 0/5/20 %: down B/s na klienta, tick p99, interpolační zastavení, korekce predikce (nesmí se zhoršit). Hypotéza 🧪: nejhorší případ ≤ 20 kB/s průměr a ≤ 50 kB/s špička, tick p99 se nezhorší o víc než 2×, predikce dál 0 korekcí bez ztráty.
 
-Cíl: klient poprvé ovlivní svět, a to **jen vstupy** (směr a tlačítka), nikdy pozicí. Server simuluje pohyb ze vstupů, klient týmž kódem predikuje a podle `last_processed_input` dělá reconciliation.
-1. ✅ **Sdílený pohybový kód:** čistá deterministická funkce `step(stav, vstup) → stav` použitá serverem i klientem (nový crate nebo modul, `#![forbid(unsafe_code)]`). Rychlost a hranice světa určuje server, vstup je jen kvantizovaný směr + příznaky. Jen sčítání, násobení a ořez v `f32` (bez `sin`/`cos` z knihovny, kvůli shodě napříč platformami); test determinismu.
-2. ✅ **Zpráva `PlayerInput` (protokol v5, skill `new-message`):** datagram klient → server s `input_seq` a několika posledními vstupy pro odolnost proti ztrátě; `Snapshot` nese `last_processed_input` pro příjemce. Max. velikost, validace rozsahů, staré a přeskakující `input_seq`, negativní testy, fuzz. Změna protokolu → nejsilnější model.
-3. ✅ **Server simuluje ze vstupů:** omezená vstupní fronta na session (hotová v kroku 2), jeden vstup na tick, chybějící vstup = žádný pohyb; limity rychlosti po typech zpráv (datagramy hotové v kroku 2) a **skórování porušení v čase** (SECURITY §6/§8 P1, H3, H16), protože vstup je první častá zpráva měnící stav.
-4. ✅ **Klient: predikce a reconciliation:** omezená historie nepotvrzených vstupů, přehrání od potvrzeného stavu, vyhlazení korekce (malé plynule, velké skokem); testy se skriptovaným serverem.
-5. ✅ **Měření a akceptace (`sixm-sim`):** simulovaní klienti posílají vstupy; měřit velikost korekcí a jejich výskyt, upload B/s (rozpočet 5 kB/s) a tick time při 64 klientech, přes proxy při ztrátě 0/5/20 % a RTT ~100 ms. Hypotéza 🧪: bez ztráty žádné korekce (deterministická shoda), při 5 % ztrátě p99 korekce ≤ 0,5 m.
-
-Mimo rozsah: kolize, fyzika, vozidla, lag compensation (střelba), delty a grid (M5). Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
+Mimo rozsah: různé frekvence podle typu entity (až s NPC a vozidly v M6), zákryt (occlusion), kolize. Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
 
 ## Rozhodnutí
 | Téma | Stav |

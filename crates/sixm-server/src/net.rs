@@ -8,6 +8,11 @@
 //! - The tick thread owns [`Server`]; network tasks never touch game state.
 //! - All queues are bounded. A full queue drops a datagram or closes the
 //!   offending connection; it never blocks the tick (ARCHITECTURE.md §3).
+//! - Each connection holds at most `conn_frame_quota` frames in the shared
+//!   queue to the tick, and the quotas of all connections fit in it, so noisy
+//!   clients cannot crowd out others (SECURITY.md §1 H4). Over its quota a
+//!   connection's datagrams are dropped and its stream is not read
+//!   (backpressure through QUIC flow control).
 //! - Every connection is address-validated with a QUIC retry token, 0-RTT is
 //!   off, TLS 1.3 only, one bidirectional stream per connection.
 
@@ -26,7 +31,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use sixm_proto::Channel;
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, STREAM_LEN_PREFIX, StreamBuffer};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub use crate::runner::{MetricsSnapshot, log_summary};
 
@@ -55,8 +60,11 @@ pub mod close_code {
 /// Network-side limits. 🧪 until M7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetLimits {
-    /// Frames from all connections waiting for the tick thread.
+    /// Frames from all connections waiting for the tick thread. At least
+    /// `max_connections × conn_frame_quota`.
     pub frame_queue: usize,
+    /// Frames one connection may have waiting in `frame_queue`.
+    pub conn_frame_quota: usize,
     /// Frames per connection waiting to be written.
     pub out_queue: usize,
     /// Events the tick thread handles per tick (rest wait).
@@ -76,17 +84,37 @@ pub struct NetLimits {
 
 impl NetLimits {
     pub fn for_server(cfg: &ServerConfig, limits: &SessionLimits) -> Self {
+        let max_connections = usize::from(cfg.max_clients).saturating_mul(2);
+        let conn_frame_quota = 32;
         Self {
-            frame_queue: 4096,
+            frame_queue: max_connections.saturating_mul(conn_frame_quota),
+            conn_frame_quota,
             out_queue: 64,
             events_per_tick: 4096,
-            max_connections: usize::from(cfg.max_clients).saturating_mul(2),
+            max_connections,
             idle_timeout: Duration::from_secs(10),
             connect_timeout: limits.handshake_timeout,
             conn_rate_per_sec: limits.rate_per_sec.saturating_mul(2),
             conn_rate_burst: limits.rate_burst.saturating_mul(2),
             metrics_interval: Duration::from_secs(5),
         }
+    }
+
+    /// Rejects limits under which the shared frame queue could fill up.
+    pub fn validate(&self) -> Result<(), NetError> {
+        let reserved = self
+            .max_connections
+            .checked_mul(self.conn_frame_quota)
+            .ok_or(NetError::Config("frame quotas overflow"))?;
+        if self.conn_frame_quota == 0 || self.max_connections == 0 {
+            return Err(NetError::Config("connection limits must be positive"));
+        }
+        if reserved > self.frame_queue {
+            return Err(NetError::Config(
+                "frame_queue must hold max_connections × conn_frame_quota",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -121,6 +149,7 @@ impl TlsIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetError {
+    Config(&'static str),
     Tls(&'static str),
     Bind(String),
     Runtime(String),
@@ -129,6 +158,7 @@ pub enum NetError {
 impl std::fmt::Display for NetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Config(m) => write!(f, "config: {m}"),
             Self::Tls(m) => write!(f, "TLS: {m}"),
             Self::Bind(m) => write!(f, "bind: {m}"),
             Self::Runtime(m) => write!(f, "runtime: {m}"),
@@ -191,6 +221,8 @@ struct FrameEvent {
     conn: ConnId,
     channel: Channel,
     bytes: Vec<u8>,
+    /// The connection's quota slot, freed when the tick thread takes it.
+    _slot: OwnedSemaphorePermit,
 }
 
 /// QUIC side of [`ServerTransport`], owned by the tick thread. Connection
@@ -272,6 +304,7 @@ impl RunningServer {
         identity: TlsIdentity,
     ) -> Result<Self, NetError> {
         cfg.validate().map_err(|e| NetError::Bind(e.to_string()))?;
+        net.validate()?;
         let server_config = quic_server_config(identity, &net)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -502,9 +535,16 @@ async fn handle_connection(
         Ok(Ok((send, recv))) => {
             let limiter =
                 TokenBucket::new(net.conn_rate_per_sec, net.conn_rate_burst, Instant::now());
+            let quota = Arc::new(Semaphore::new(net.conn_frame_quota));
+            let input = Input {
+                conn: conn_id,
+                frame_tx: &frame_tx,
+                quota: &quota,
+                counters: &counters,
+            };
             tokio::select! {
-                code = read_stream(recv, conn_id, &frame_tx, limiter.clone(), &counters) => code,
-                code = read_datagrams(&connection, conn_id, &frame_tx, limiter, &counters) => code,
+                code = read_stream(recv, &input, limiter.clone()) => code,
+                code = read_datagrams(&connection, &input, limiter) => code,
                 code = write_frames(&connection, send, out_rx, &counters) => code,
             }
         }
@@ -515,14 +555,18 @@ async fn handle_connection(
     connection.close(VarInt::from_u32(close), b"");
 }
 
+/// What both readers of one connection share.
+struct Input<'a> {
+    conn: ConnId,
+    frame_tx: &'a std_mpsc::SyncSender<FrameEvent>,
+    /// Free slots of this connection in `frame_tx`.
+    quota: &'a Arc<Semaphore>,
+    counters: &'a PayloadCounters,
+}
+
 /// Reads length-prefixed frames from the client stream. Returns a close code.
-async fn read_stream(
-    mut recv: RecvStream,
-    conn_id: ConnId,
-    frame_tx: &std_mpsc::SyncSender<FrameEvent>,
-    mut limiter: TokenBucket,
-    counters: &PayloadCounters,
-) -> u32 {
+async fn read_stream(mut recv: RecvStream, input: &Input<'_>, mut limiter: TokenBucket) -> u32 {
+    let conn_id = input.conn;
     let mut reassembly = StreamBuffer::new();
     let mut buf = [0u8; 2048];
     loop {
@@ -534,7 +578,7 @@ async fn read_stream(
             Ok(Some(n)) => n,
             Ok(None) | Err(_) => return close_code::NORMAL,
         };
-        PayloadCounters::add(&counters.up, n);
+        PayloadCounters::add(&input.counters.up, n);
         let Some(chunk) = buf.get(..n) else {
             return close_code::PROTOCOL_ERROR;
         };
@@ -545,17 +589,24 @@ async fn read_stream(
             match reassembly.pop_frame() {
                 Ok(Some(frame)) => {
                     // A stream frame cannot be dropped silently: over the
-                    // connection rate or a full queue closes the connection.
+                    // connection rate closes the connection. Over the quota
+                    // the stream waits (QUIC flow control pushes back).
                     if !limiter.try_take(Instant::now()) {
                         tracing::debug!(conn = conn_id, "stream frame rate exceeded");
                         return close_code::PROTOCOL_ERROR;
                     }
+                    let Ok(slot) = Arc::clone(input.quota).acquire_owned().await else {
+                        return close_code::NORMAL;
+                    };
                     let event = FrameEvent {
                         conn: conn_id,
                         channel: Channel::Stream,
                         bytes: frame,
+                        _slot: slot,
                     };
-                    if frame_tx.try_send(event).is_err() {
+                    // Quotas fit in the queue; full only while frames of
+                    // just-closed connections still wait there.
+                    if input.frame_tx.try_send(event).is_err() {
                         return close_code::OVERLOADED;
                     }
                 }
@@ -569,26 +620,29 @@ async fn read_stream(
     }
 }
 
-/// Forwards client datagrams. Oversized or excess datagrams are dropped.
+/// Forwards client datagrams. Oversized, excess or over-quota datagrams are
+/// dropped.
 async fn read_datagrams(
     connection: &quinn::Connection,
-    conn_id: ConnId,
-    frame_tx: &std_mpsc::SyncSender<FrameEvent>,
+    input: &Input<'_>,
     mut limiter: TokenBucket,
-    counters: &PayloadCounters,
 ) -> u32 {
     loop {
         let Ok(datagram) = connection.read_datagram().await else {
             return close_code::NORMAL;
         };
-        PayloadCounters::add(&counters.up, datagram.len());
+        PayloadCounters::add(&input.counters.up, datagram.len());
         if datagram.len() > MAX_DATAGRAM_FRAME || !limiter.try_take(Instant::now()) {
             continue;
         }
-        let _ = frame_tx.try_send(FrameEvent {
-            conn: conn_id,
+        let Ok(slot) = Arc::clone(input.quota).try_acquire_owned() else {
+            continue;
+        };
+        let _ = input.frame_tx.try_send(FrameEvent {
+            conn: input.conn,
             channel: Channel::Datagram,
             bytes: datagram.to_vec(),
+            _slot: slot,
         });
     }
 }

@@ -15,7 +15,7 @@ use sixm_client::{
 use sixm_proto::{DisconnectCode, MessageType, PROTOCOL_VERSION};
 use sixm_server::auth::AuthPolicy;
 use sixm_server::config::ServerConfig;
-use sixm_server::net::{NetLimits, RunningServer, TlsIdentity};
+use sixm_server::net::{NetError, NetLimits, RunningServer, TlsIdentity};
 use sixm_server::session::SessionLimits;
 
 const TOKEN: &str = "0123456789abcdef";
@@ -673,4 +673,99 @@ fn handshake_is_retried_after_timeout() {
     });
     drop(rt);
     server.shutdown();
+}
+
+/// SECURITY.md §1 H4: noisy but valid clients (acks far over the rate, which
+/// is dropped without a violation) must not fill the shared queue to the
+/// tick thread so that an honest client's `Hello` is refused. The tick here
+/// handles one frame per tick, so the queue would fill within a second.
+#[test]
+fn noisy_clients_cannot_starve_honest_handshake() {
+    let cert = dev_cert();
+    let cfg = ServerConfig {
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        auth: AuthPolicy::dev_token(TOKEN).unwrap(),
+        max_clients: 4,
+        ..ServerConfig::default()
+    };
+    let limits = SessionLimits::default();
+    let net = NetLimits {
+        frame_queue: 64,
+        conn_frame_quota: 8,
+        events_per_tick: 1,
+        ..NetLimits::for_server(&cfg, &limits)
+    };
+    let identity = TlsIdentity {
+        chain: vec![cert.cert.clone()],
+        key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key.clone())),
+    };
+    let server = RunningServer::start_with(cfg, limits, net, identity).unwrap();
+    let ccfg = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    let result = rt.block_on(async {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut ready = Vec::new();
+        for _ in 0..3 {
+            let mut conn = connect(&ccfg).await.unwrap();
+            let mut rejected = 0;
+            let (snap, _) = conn.raw.recv_snapshot(&mut rejected).await.unwrap();
+            ready.push((conn, snap.server_tick));
+        }
+        let mut noisy = Vec::new();
+        for (conn, tick) in ready {
+            let ack = sixm_proto::SnapshotAck {
+                last_tick: tick,
+                history: 0,
+            };
+            let stop = stop.clone();
+            noisy.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..20 {
+                        let _ = conn.raw.send_ack(&ack);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                conn.raw.close().await;
+            }));
+        }
+        // Let the noise build up in the queue.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let honest = connect(&ccfg).await.map(|c| c.welcome);
+        stop.store(true, Ordering::Relaxed);
+        for task in noisy {
+            let _ = task.await;
+        }
+        honest
+    });
+    drop(rt);
+    server.shutdown();
+    assert!(result.is_ok(), "honest client refused: {result:?}");
+}
+
+/// Limits under which the shared queue could fill up are refused at start.
+#[test]
+fn limits_that_could_fill_the_queue_are_refused() {
+    let cfg = ServerConfig::default();
+    let limits = SessionLimits::default();
+    let ok = NetLimits::for_server(&cfg, &limits);
+    assert_eq!(ok.validate(), Ok(()));
+    for bad in [
+        NetLimits {
+            frame_queue: ok.frame_queue - 1,
+            ..ok
+        },
+        NetLimits {
+            conn_frame_quota: 0,
+            ..ok
+        },
+        NetLimits {
+            conn_frame_quota: usize::MAX,
+            ..ok
+        },
+    ] {
+        assert!(
+            matches!(bad.validate(), Err(NetError::Config(_))),
+            "{bad:?}"
+        );
+    }
 }

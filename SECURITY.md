@@ -25,7 +25,7 @@ Popisuje jádro, jak skutečně existuje po Úloze 2 (M0–M3): `sixm-proto`, `s
 ### 1.2 Hranice důvěry a cesta vstupu
 Vše, co přijde z UDP socketu, je nedůvěryhodné až do centrální validace. Vrstvy v pořadí, ve kterém je paket projde:
 1. **Socket a QUIC (quinn):** retry token u každého spojení (ověření adresy proti spoofingu), max. `2 × max_clients` spojení, TLS 1.3 + ALPN `sixm` do 5 s, bez 0-RTT, limit zesílení odpovědí dle QUIC.
-2. **Úloha spojení (async):** rámec max. 4096 B (stream) / 1100 B (datagram), rate limit 120/s + burst 60 na spojení a kanál, společná fronta do tick vlákna 4096 rámců. Stream nad limitem nebo plná fronta = zavření spojení; datagram nad limitem se zahodí.
+2. **Úloha spojení (async):** rámec max. 4096 B (stream) / 1100 B (datagram), rate limit 120/s + burst 60 na spojení a kanál, společná fronta do tick vlákna 4096 rámců, z ní každé spojení max. 32. Stream nad rate limitem = zavření spojení, nad kvótou čeká; datagram nad limitem nebo kvótou se zahodí.
 3. **Tick vlákno, centrální validace (`validation.rs`):** stav session (`Hello` jen jednou a jako první, `SnapshotAck` jen v `Active`), směr a kanál typu, bounded dekódování, rate limit session 60/s + burst 30 pro všechny zprávy, `SnapshotAck` navíc max. 40/s, inbox 64; po 9. porušení odpojení, chybná verze nebo token odpojí hned. Neznámé = odmítnuto.
 4. **Svět:** mění ho jen tick podle validovaných příkazů. Dnes klient svět neovlivňuje vůbec (kromě vzniku a zániku vlastní entity spojením a odpojením).
 
@@ -48,7 +48,7 @@ Testy k ochranám jsou v [`docs/security-tests.md`](docs/security-tests.md).
 | H1 | Malformovaný, neúplný nebo obří paket shodí nebo zahltí server | bounded typy, max. velikost rámce i zprávy, dekódování bez alokace podle hodnoty od klienta, lints bez `unwrap`/`panic`/indexování, fuzz v CI | žádné známé |
 | H2 | Neznámý typ, opačný směr nebo zpráva v nesprávném stavu | centrální validace, odmítnutí, počítání porušení, odpojení | žádné známé |
 | H3 | Záplava zpráv jedním klientem | rate limit spojení (před tickem) i session, inbox, `commands_per_tick`; datagramy nad limitem se zahodí bez trestu (ztráta je u datagramů normální) | limity jsou společné pro všechny typy → po typech v M4 (§8 P1) |
-| H4 | Záplava z mnoha spojení zaplní společnou frontu do ticku | fronta 4096, tick zpracuje max. 4096 událostí | stream rámec poctivého klienta při plné frontě = jeho odpojení (`Overloaded`) → TODO |
+| H4 | Záplava z mnoha spojení zaplní společnou frontu do ticku | každé spojení má ve frontě kvótu 32 rámců a součet kvót se do fronty vejde (kontrola při startu); nad kvótou se datagramy zahodí a stream se nečte (backpressure) | fronta se může zaplnit jen krátce rámci právě zavřených spojení; opraveno 10. 12. 2026 s regresním testem |
 | H5 | Vyčerpání spojení a slotů (mnoho handshaků, pomalý handshake) | retry token, max. spojení, timeout QUIC handshaku a `Hello` 5 s, max. 16 rozpracovaných handshaků | **bez limitu podle IP** (jedna adresa obsadí sloty) → TODO, §8 P1; opuštěný pokus drží slot do idle timeoutu 10 s → TODO |
 | H6 | Spoofing zdrojové adresy, zesílení odpovědí | retry token před alokací spojení, QUIC limit zesílení | volumetrický DDoS řeší hosting (§8 P2) |
 | H7 | Replay a úprava paketů | TLS 1.3 (AEAD), bez 0-RTT, čísla paketů QUIC | test token je statický sdílený klíč: kdo ho zná, připojí se → jen `dev-insecure`, nahradí M8 |

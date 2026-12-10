@@ -19,7 +19,7 @@
 - **Úloha 2, krok 4 (model hrozeb v1):** `SECURITY.md` §1 podle skutečného jádra: aktiva, 4 vrstvy hranice důvěry s limity, aktéři, 16 hrozeb s ochranou v kódu a zbytkovým rizikem (odkazy do TODO), předpoklady. Nové zjištění: plná společná fronta do ticku může odpojit poctivého klienta (H4, TODO)
 - **Oprava H4 (bezpečnost):** hluční klienti mohli zaplnit společnou frontu do ticku a odpojit poctivého klienta při handshaku (regresní test to před opravou potvrdil). Teď má každé spojení kvótu 32 rámců (semafor), součet kvót se do fronty vejde (`NetLimits::validate` při startu); nad kvótou se datagramy zahodí a stream čeká. Výkon beze změny (64 klientů: tick p99 96 µs, down 3,8 kB/s, up 1,4 kB/s)
 - **Úloha 2, krok 5 (konfigurační soubor):** `SIXM_CONFIG` = plochá podmnožina TOML, vlastní parser bez závislosti (max. 16 KiB, neznámý/opakovaný klíč, tajemství v souboru a chybná syntaxe = chyba s číslem řádku, bez opakování obsahu); výchozí hodnoty < soubor < env, stejná validace (loopback); relativní cesty od složky souboru; vzor `config/server.example.toml` (test ověřuje, že odpovídá výchozím hodnotám)
-- **Úloha 2 hotová.** **Další krok:** vybrat další úlohu z ROADMAP
+- **Úloha 2 hotová.** **Zvolena Úloha 3 (M4: vstupy, predikce, reconciliation)**, kroky v ROADMAP. **Další krok:** Úloha 3, krok 1 (sdílený pohybový kód)
 - **Benchmark AOI (profil `perf`, loopback, 64 klientů, poloměr 150 m, entity se pohybují):**
   | Rozmístění | tick p95 / p99 | down UDP na klienta průměr / max | z toho data |
   |---|---|---|---|

@@ -83,19 +83,17 @@ Herní adaptér (dle S1), resources a sandbox (P2), admin panel (RBAC, MFA, audi
 | Škálování | benchmarky 2/10/32/64 klientů |
 | Bezpečnost | fuzz dekodéru, malformované/obří pakety, replay, rate limity, oprávnění (od M2, plně do M8) |
 
-## 🎯 Aktuální úloha pro agenta: Úloha 2 (uzavřít brány M0–M3)
-**Úloha 2 je hotová** 2026-12-10 (kroky 1–5 a oprava H4). Další úlohu vybrat podle priorit (P1 bezpečnost z `TODO.md`, M4).
+## 🎯 Aktuální úloha pro agenta: Úloha 3 (M4 – vstupy, predikce, reconciliation)
+**Hotovo:** Úloha 1 (tenký řez M0–M3, 2026-12-09) a Úloha 2 (brány M0–M3: ack snapshotů, `Transport` trait, reconnect a retry handshaku, model hrozeb v1, konfigurační soubor, oprava H4; 2026-12-10).
 
-**Úloha 1** (tenký řez M0–M3: workspace, tick, handshake, QUIC, snapshoty, interpolace, metriky, AOI poloměr, fuzz) je **hotová** 2026-12-09, transport potvrzen spikem (ADR-0001).
+Cíl: klient poprvé ovlivní svět, a to **jen vstupy** (směr a tlačítka), nikdy pozicí. Server simuluje pohyb ze vstupů, klient týmž kódem predikuje a podle `last_processed_input` dělá reconciliation.
+1. **Sdílený pohybový kód:** čistá deterministická funkce `step(stav, vstup) → stav` použitá serverem i klientem (nový crate nebo modul, `#![forbid(unsafe_code)]`). Rychlost a hranice světa určuje server, vstup je jen kvantizovaný směr + příznaky. Jen sčítání, násobení a ořez v `f32` (bez `sin`/`cos` z knihovny, kvůli shodě napříč platformami); test determinismu.
+2. **Zpráva `PlayerInput` (protokol v5, skill `new-message`):** datagram klient → server s `input_seq` a několika posledními vstupy pro odolnost proti ztrátě; `Snapshot` nese `last_processed_input` pro příjemce. Max. velikost, validace rozsahů, staré a přeskakující `input_seq`, negativní testy, fuzz. Změna protokolu → nejsilnější model.
+3. **Server simuluje ze vstupů:** omezená vstupní fronta na session, jeden vstup na tick, chybějící vstup = žádný pohyb; limity rychlosti **po typech zpráv** a **skórování porušení v čase** (SECURITY §6/§8 P1, H3, H16), protože vstup je první častá zpráva měnící stav.
+4. **Klient: predikce a reconciliation:** omezená historie nepotvrzených vstupů, přehrání od potvrzeného stavu, vyhlazení korekce (malé plynule, velké skokem); testy se skriptovaným serverem.
+5. **Měření a akceptace (`sixm-sim`):** simulovaní klienti posílají vstupy; měřit velikost korekcí a jejich výskyt, upload B/s (rozpočet 5 kB/s) a tick time při 64 klientech, přes proxy při ztrátě 0/5/20 % a RTT ~100 ms. Hypotéza 🧪: bez ztráty žádné korekce (deterministická shoda), při 5 % ztrátě p99 korekce ≤ 0,5 m.
 
-Doplnit, co branám a výstupům M0–M3 chybí:
-1. ✅ **Ack snapshotů (M3):** zpráva klient → server s potvrzením posledního přijatého ticku; limit, validace, rate limit, negativní testy (skill `new-message`). Základ pro delty v M5. Změna protokolu → nejsilnější model.
-2. ✅ **Rozhraní `Transport` (M0, ADR-0001):** QUIC za traitem v serveru i klientovi, tick a validace na něm nezávisí.
-3. ✅ **Reconnect a timeout (brána M2):** test opětovného připojení (nová session, stará entita zanikne), klient opakuje handshake i po timeoutu s backoffem; měření přes proxy při 20 % ztrátě.
-4. ✅ **Model hrozeb v1 (M0):** `SECURITY.md` §1 podle skutečného jádra.
-5. ✅ **Konfigurační soubor (M0, `AGENTS.md` › Konvence):** soubor + env, bezpečné výchozí hodnoty, validace (pokud zbude čas).
-
-Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
+Mimo rozsah: kolize, fyzika, vozidla, lag compensation (střelba), delty a grid (M5). Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
 
 ## Rozhodnutí
 | Téma | Stav |

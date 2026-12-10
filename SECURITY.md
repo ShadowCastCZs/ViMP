@@ -79,7 +79,7 @@ Prototyp M0–M7 je **dev-only**:
 - Nic odloženého se nesmí „zapomenout“: u každé zkratky je položka v `TODO.md` s odkazem na milník, který ji odstraní.
 
 ## 4. Server authority [P0]
-Klient nesmí sám určovat ani potvrzovat: pozici a rychlost, teleport, zdraví/poškození/smrt, zásahy a kadenci, munici a vlastnictví zbraní, inventář, peníze, vlastnictví a stav vozidel, vznik a zánik entit, oprávnění a admin funkce.
+Klient nesmí sám určovat ani potvrzovat: pozici a rychlost (výjimka: vlastní postava v režimu `client_movement`, viz níže), teleport, zdraví/poškození/smrt, zásahy a kadenci, munici a vlastnictví zbraní, inventář, peníze, vlastnictví a stav vozidel, vznik a zánik entit, oprávnění a admin funkce.
 Klient neposílá „způsobil jsem 100 poškození“. Pošle požadavek na útok a server vyhodnotí, zda je možný a s jakým výsledkem.
 
 ## 5. Validace událostí [P0]
@@ -88,7 +88,7 @@ existenci typu zprávy · oprávnění hráče · strukturu a datové typy · ro
 Neznámé nebo nepovolené události se odmítnou. Žádná událost nemá důvěru jen proto, že přišla z oficiálního klienta.
 
 ## 6. Anti-cheat kontroly [P1]
-- **Pohyb:** preferuj server-side simulaci z inputu před heuristikami nad pozicemi. Kde klient posílá pozice, kontroluj rychlost, nemožné skoky a teleport.
+- **Pohyb:** preferuj server-side simulaci z inputu před heuristikami nad pozicemi. Kde klient posílá pozice, kontroluj rychlost, nemožné skoky a teleport. **Herní klient (rozhodnutí 2026-12-10):** server nemá kolize ani terén hry, proto ve hře platí `PlayerState` od klienta, ale jen po kontrole: vodorovná a svislá rychlost proti limitu režimu (pěšky / vozidlo), skok mezi ticky, hranice světa, pořadí a frekvence; neplatný stav = odmítnutí + porušení, pozice zůstane poslední platná. Zbytkové riziko: pohyb v rámci limitů (speedhack pod limitem, průchod zdí, nárok na „vozidlo“) nejde bez herních dat poznat → statistika a nahlášení v M7/M8.
 - **Střelba:** kadence, munice, vlastnictví zbraně, zásah přes lag compensation s pevným oknem.
 - **Entity:** zákaz vytváření a měnění cizích entit.
 - **Reakce:** odmítnout, opravit stav, omezit požadavky, zalogovat, odpojit.

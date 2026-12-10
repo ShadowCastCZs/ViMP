@@ -18,6 +18,8 @@ allow = [
     # Permissive licenses of the TLS stack (ring, rustls-webpki, untrusted, subtle).
     "ISC",
     "BSD-3-Clause",
+    # retour and libudis86-sys (sixm-game tick hook only; ROADMAP › Rozhodnutí).
+    "BSD-2-Clause",
 ]
 
 [licenses.private]

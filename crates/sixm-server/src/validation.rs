@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use sixm_movement::MoveInput;
 use sixm_proto::{
-    Channel, Direction, Hello, MessageType, PROTOCOL_VERSION, PlayerInput, ProtoError, SnapshotAck,
-    decode_frame, peek_hello_version,
+    Channel, Direction, Hello, MessageType, PROTOCOL_VERSION, PlayerInput, PlayerState, ProtoError,
+    SnapshotAck, decode_frame, peek_hello_version,
 };
 
 use crate::auth::AuthPolicy;
@@ -51,6 +51,14 @@ pub enum Rejection {
     InputStale,
     /// `PlayerInput` sequence jumped further than any lost datagrams explain.
     InputSeqJump,
+    /// `PlayerState` not newer than the last one (reordering; dropped, not
+    /// punished).
+    StateStale,
+    /// `PlayerState` sequence jumped further than lost datagrams explain.
+    StateSeqJump,
+    /// `PlayerState` movement impossible since the last accepted state
+    /// (speed, jump, teleport); the character stays where it was.
+    StateMovement,
     InboxFull,
     SessionClosing,
 }
@@ -86,7 +94,7 @@ pub fn validate(
         (Channel::Datagram, Some(MessageType::SnapshotAck)) => {
             (&mut session.ack_limiter, Rejection::AckRateLimited)
         }
-        (Channel::Datagram, Some(MessageType::PlayerInput)) => {
+        (Channel::Datagram, Some(MessageType::PlayerInput | MessageType::PlayerState)) => {
             (&mut session.input_limiter, Rejection::InputRateLimited)
         }
         _ => (&mut session.limiter, Rejection::RateLimited),
@@ -101,8 +109,14 @@ pub fn validate(
         (SessionState::Joining | SessionState::Active, MessageType::Hello) => false,
         (SessionState::Active, MessageType::SnapshotAck) => true,
         (SessionState::AwaitingHello | SessionState::Joining, MessageType::SnapshotAck) => false,
-        (SessionState::Active, MessageType::PlayerInput) => true,
-        (SessionState::AwaitingHello | SessionState::Joining, MessageType::PlayerInput) => false,
+        // Movement authority is the server's policy: each mode accepts one
+        // of the two movement messages.
+        (SessionState::Active, MessageType::PlayerInput) => !session.client_movement,
+        (SessionState::Active, MessageType::PlayerState) => session.client_movement,
+        (
+            SessionState::AwaitingHello | SessionState::Joining,
+            MessageType::PlayerInput | MessageType::PlayerState,
+        ) => false,
         // Server→client types never pass `decode_frame` from a client.
         (_, MessageType::Welcome | MessageType::Disconnect | MessageType::Snapshot) => false,
     };
@@ -137,6 +151,10 @@ pub fn validate(
             let input = frame.decode::<PlayerInput>().map_err(Rejection::Proto)?;
             validate_input(session, &input)
         }
+        MessageType::PlayerState => {
+            let state = frame.decode::<PlayerState>().map_err(Rejection::Proto)?;
+            validate_state(session, state)
+        }
         MessageType::Welcome | MessageType::Disconnect | MessageType::Snapshot => {
             Err(Rejection::NotAllowedInState {
                 msg: frame.msg_type,
@@ -144,6 +162,21 @@ pub fn validate(
             })
         }
     }
+}
+
+/// Order checks for a decoded (range-checked) `PlayerState`; the movement
+/// itself is checked by the tick against the world.
+fn validate_state(session: &mut Session, state: PlayerState) -> Result<Command, Rejection> {
+    if let Some(last) = session.last_state_seq {
+        let Some(ahead) = state.seq.checked_sub(last).filter(|a| *a > 0) else {
+            return Err(Rejection::StateStale);
+        };
+        if ahead >= session.max_input_seq_gap() {
+            return Err(Rejection::StateSeqJump);
+        }
+    }
+    session.last_state_seq = Some(state.seq);
+    Ok(Command::State(state))
 }
 
 /// Sequence checks for a decoded (range-checked) `PlayerInput`.

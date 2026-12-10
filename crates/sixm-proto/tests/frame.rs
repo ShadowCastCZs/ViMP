@@ -71,7 +71,7 @@ fn rejects_empty_frame() {
 
 #[test]
 fn rejects_unknown_type() {
-    for tag in [0u8, 7, 200, 255] {
+    for tag in [0u8, 8, 200, 255] {
         assert_eq!(
             decode_frame(&[tag, 0, 0], Channel::Stream, C2S),
             Err(ProtoError::UnknownMessageType(tag))

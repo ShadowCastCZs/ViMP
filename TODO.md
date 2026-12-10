@@ -1,7 +1,11 @@
 # TODO.md – 6M
 (max ~30 řádků; hotové smaž nebo sbal)
 
-## Teď (M5 přijat; další úloha podle ROADMAP)
+## Teď (S1 spike, ROADMAP › Rozhodnutí)
+- [ ] S1: síť v `sixm-game` (tokio + `sixm-client` mimo herní vlákno, `PlayerState` každý tick, snapshoty) a zobrazení cizí postavy – vznik postav jen async `VI_CREATE_PED_ASYNC` + interní funkce enginu (neověřeno), náhradou ovládnout existující NPC
+- [ ] S1: ověřit `SET_ENTITY_COORDS_NO_OFFSET` (přesný zápis pozice), vstup (`IS_CONTROL_PRESSED`), návrat na serverovou pozici po odmítnutí; natočení do snapshotu (protokol)
+- [ ] Pohyb klientem: první stav po připojení umístí postavu volně (spawn určí server v M8); příznak „ve vozidle“ (vyšší limit) server neověří; pohyb pod limity (speedhack, zdi) nepoznáme → statistika M7/M8
+- [ ] Testovací úprava hry: ostatní mody jsou na testovacím PC dočasně vypnuté (složka `mods-off`, postup v `OBNOVENI.txt`), vrátit po S1
 - [ ] Opuštěný pokus o handshake (klient to vzdal, jeho close se ztratil) drží slot do idle timeoutu (10 s) → u plného serveru `ServerFull`. Řešení: převzetí session podle identity hráče (až bude identita) nebo kratší timeout pro neaktivní spojení
 - [ ] `f32` daleko od počátku: při 1 000 km je krok `f32` 6 cm (pohyb za tick 17 cm) → souřadnice relativně k buňce gridu (až podle velikosti mapy hry, S1)
 - [ ] Hodiny klienta a serveru: klient tikající rychleji než server přeplní frontu vstupů (8) a ztratí vstupy → korekce. Na jednom stroji se neprojevilo; řešit odhadem serverového ticku / jemným zrychlením klienta (M7, skutečná síť)
@@ -15,7 +19,6 @@
 - [ ] Regresní test timeoutu zápisu (klient nečte stream) – snapshoty jdou datagramy, stream nese jen `Welcome`/`Disconnect`, zatím nejde vyvolat
 - [ ] Rozhodnout crypto backend `ring` vs. `aws-lc-rs` (ROADMAP › Rozhodnutí)
 - [ ] Omezit logování odmítnutých zpráv (SECURITY §13, P1) – zatím `debug` na každou, `warn` jen při odpojení
-- [ ] Ověřit v Claude Code: názvy modelů, `model:` a `allowed-tools` ve skillech, syntaxe hooků
 
 ## Dev zkratky k odstranění (SECURITY §3)
 | Zkratka | Odstraní milník |
@@ -26,6 +29,5 @@
 Každá zkratka za `dev-insecure` se sem zapíše hned při vzniku s odkazem na milník, který ji odstraní.
 
 ## Později
-- [ ] S1 spike game adapteru (po M2)
 - [ ] Poskytovatel identity (před M8)
 - [ ] Revize 🧪 čísel v `ARCHITECTURE.md` (po M7)

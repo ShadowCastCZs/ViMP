@@ -22,8 +22,8 @@ use rustls_pki_types::CertificateDer;
 use sixm_proto::frame::{StreamBuffer, encode_stream_frame};
 use sixm_proto::{
     BoundedString, Channel, Direction, Disconnect, DisconnectCode, Hello, MessageType,
-    PROTOCOL_VERSION, PlayerInput, ProtoError, Snapshot, SnapshotAck, Welcome, decode_frame,
-    encode_frame,
+    PROTOCOL_VERSION, PlayerInput, PlayerState, ProtoError, Snapshot, SnapshotAck, Welcome,
+    decode_frame, encode_frame,
 };
 
 /// Must match the server's ALPN.
@@ -374,6 +374,15 @@ impl<T: ClientTransport> ClientSession<T> {
         let mut buf = [0u8; 1 + PlayerInput::MAX_PAYLOAD];
         let n = encode_frame(input, &mut buf).map_err(ClientError::Protocol)?;
         let frame = buf.get(..n).ok_or(ClientError::Config("input buffer"))?;
+        self.send_datagram(frame)
+    }
+
+    /// Sends a `PlayerState` datagram (servers with client movement; the
+    /// next one supersedes a lost one).
+    pub fn send_state(&self, state: &PlayerState) -> Result<(), ClientError> {
+        let mut buf = [0u8; 1 + PlayerState::MAX_PAYLOAD];
+        let n = encode_frame(state, &mut buf).map_err(ClientError::Protocol)?;
+        let frame = buf.get(..n).ok_or(ClientError::Config("state buffer"))?;
         self.send_datagram(frame)
     }
 

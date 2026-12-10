@@ -1395,3 +1395,228 @@ mod delta {
         assert_eq!(got, want);
     }
 }
+
+/// S1 / ROADMAP › Rozhodnutí (autorita nad pohybem): game clients report
+/// their character (`PlayerState`), the server checks it.
+mod player_state {
+    use super::*;
+    use sixm_proto::PlayerState;
+    use sixm_server::entity::EntityId;
+
+    fn state_bytes(seq: u32, position: [f32; 3], flags: u8) -> Vec<u8> {
+        let msg = PlayerState {
+            seq,
+            position,
+            velocity: [0.0; 3],
+            heading: 0.0,
+            flags,
+        };
+        let mut buf = [0u8; 64];
+        let n = encode_frame(&msg, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    fn client_server() -> Server {
+        let cfg = ServerConfig {
+            client_movement: true,
+            ..config(4)
+        };
+        Server::new(cfg, SessionLimits::default(), 16)
+    }
+
+    /// Joined, active session and its entity.
+    fn active(s: &mut Server, now: Instant) -> (SessionId, EntityId) {
+        let id = join(s, now);
+        s.tick();
+        let _ = s.take_outgoing();
+        (id, s.session(id).unwrap().entity.unwrap())
+    }
+
+    fn send(s: &mut Server, id: SessionId, bytes: &[u8], now: Instant) -> ReceiveOutcome {
+        s.receive(id, Channel::Datagram, bytes, now)
+    }
+
+    #[test]
+    fn movement_mode_is_the_servers_choice() {
+        let now = Instant::now();
+        // Default server: simulates inputs, refuses client states.
+        let mut s = server(4, 16);
+        let id = join(&mut s, now);
+        assert!(matches!(
+            send(&mut s, id, &state_bytes(0, [1.0, 0.0, 0.0], 0), now),
+            ReceiveOutcome::Rejected(Rejection::NotAllowedInState { .. })
+        ));
+        s.tick();
+        assert!(matches!(
+            send(&mut s, id, &state_bytes(0, [1.0, 0.0, 0.0], 0), now),
+            ReceiveOutcome::Rejected(Rejection::NotAllowedInState { .. })
+        ));
+        // Client-movement server: refuses inputs.
+        let mut c = client_server();
+        let (id, _) = active(&mut c, now);
+        let input = {
+            let msg = sixm_proto::PlayerInput {
+                newest_seq: 0,
+                inputs: sixm_proto::BoundedVec::try_from(vec![sixm_proto::InputCmd::default()])
+                    .unwrap(),
+            };
+            let mut buf = [0u8; 32];
+            let n = encode_frame(&msg, &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        assert!(matches!(
+            send(&mut c, id, &input, now),
+            ReceiveOutcome::Rejected(Rejection::NotAllowedInState { .. })
+        ));
+    }
+
+    #[test]
+    fn state_before_joining_is_rejected() {
+        let now = Instant::now();
+        let mut s = client_server();
+        let id = join(&mut s, now); // Joining, not Active yet
+        assert!(matches!(
+            send(&mut s, id, &state_bytes(0, [1.0, 0.0, 0.0], 0), now),
+            ReceiveOutcome::Rejected(Rejection::NotAllowedInState { .. })
+        ));
+    }
+
+    #[test]
+    fn possible_movement_is_applied_impossible_is_refused() {
+        let now = Instant::now();
+        let mut s = client_server();
+        let (id, e) = active(&mut s, now);
+        // First state places the character (the game decides the start).
+        assert_eq!(
+            send(&mut s, id, &state_bytes(0, [500.0, 20.0, 3.0], 0), now),
+            ReceiveOutcome::Accepted
+        );
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [500.0, 20.0, 3.0]);
+        // On foot one tick later: 0.3 m is fine.
+        assert_eq!(
+            send(&mut s, id, &state_bytes(1, [500.3, 20.0, 3.0], 0), now),
+            ReceiveOutcome::Accepted
+        );
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [500.3, 20.0, 3.0]);
+        // A 50 m jump in one tick is a teleport: refused, character stays.
+        let before = s.rejections();
+        send(&mut s, id, &state_bytes(2, [550.0, 20.0, 3.0], 0), now);
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [500.3, 20.0, 3.0]);
+        assert_eq!(s.rejections(), before + 1);
+        assert_eq!(s.session(id).unwrap().violations, 1);
+        // The same distance in a vehicle over 20 ticks (75 m/s) is fine.
+        for _ in 0..19 {
+            s.tick();
+        }
+        send(
+            &mut s,
+            id,
+            &state_bytes(3, [550.0, 20.0, 3.0], PlayerState::FLAG_IN_VEHICLE),
+            now,
+        );
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [550.0, 20.0, 3.0]);
+        // Falling 1.5 m in a tick (45 m/s) passes, 5 m (150 m/s) does not.
+        send(&mut s, id, &state_bytes(4, [550.0, 20.0, 1.5], 0), now);
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [550.0, 20.0, 1.5]);
+        send(&mut s, id, &state_bytes(5, [550.0, 20.0, -3.5], 0), now);
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [550.0, 20.0, 1.5]);
+    }
+
+    #[test]
+    fn repeated_teleports_disconnect() {
+        let now = Instant::now();
+        let mut s = client_server();
+        let (id, _) = active(&mut s, now);
+        send(&mut s, id, &state_bytes(0, [0.0, 0.0, 0.0], 0), now);
+        s.tick();
+        for seq in 1..=20u32 {
+            let x = if seq % 2 == 0 { 0.0 } else { 900.0 };
+            send(&mut s, id, &state_bytes(seq, [x, 0.0, 0.0], 0), now);
+            s.tick();
+        }
+        assert!(
+            s.session(id).is_none(),
+            "disconnected for too many violations"
+        );
+    }
+
+    #[test]
+    fn stale_states_are_dropped_and_jumps_punished() {
+        let now = Instant::now();
+        let mut s = client_server();
+        let (id, e) = active(&mut s, now);
+        assert_eq!(
+            send(&mut s, id, &state_bytes(10, [1.0, 0.0, 0.0], 0), now),
+            ReceiveOutcome::Accepted
+        );
+        for stale in [10u32, 9, 0] {
+            assert_eq!(
+                send(&mut s, id, &state_bytes(stale, [2.0, 0.0, 0.0], 0), now),
+                ReceiveOutcome::Rejected(Rejection::StateStale)
+            );
+        }
+        assert_eq!(
+            s.session(id).unwrap().violations,
+            0,
+            "reordering is not punished"
+        );
+        assert_eq!(
+            send(&mut s, id, &state_bytes(10 + 256, [1.0, 0.0, 0.0], 0), now),
+            ReceiveOutcome::Rejected(Rejection::StateSeqJump)
+        );
+        assert_eq!(s.session(id).unwrap().violations, 1);
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn states_share_the_input_rate_budget() {
+        let now = Instant::now();
+        let mut s = client_server();
+        let (id, _) = active(&mut s, now);
+        let mut limited = 0;
+        for seq in 0..100u32 {
+            if let ReceiveOutcome::Rejected(Rejection::InputRateLimited) =
+                send(&mut s, id, &state_bytes(seq, [0.0; 3], 0), now)
+            {
+                limited += 1;
+            }
+        }
+        assert!(limited >= 50, "{limited}");
+        assert_eq!(
+            s.session(id).unwrap().violations,
+            0,
+            "over budget = dropped"
+        );
+    }
+
+    #[test]
+    fn malformed_states_are_violations() {
+        let now = Instant::now();
+        let mut s = client_server();
+        let (id, e) = active(&mut s, now);
+        let mut nan = state_bytes(0, [0.0; 3], 0);
+        let at = nan.len() - 5 - 12 - 12; // first position float
+        nan[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let mut bad_flags = state_bytes(0, [0.0; 3], 0);
+        *bad_flags.last_mut().unwrap() = 0x80; // unknown flag, sent raw
+        for bad in [nan, vec![MessageType_PLAYER_STATE], bad_flags] {
+            assert!(matches!(
+                send(&mut s, id, &bad, now),
+                ReceiveOutcome::Rejected(Rejection::Proto(_))
+            ));
+        }
+        s.tick();
+        assert_eq!(s.entity(e).unwrap().position, [0.0; 3]);
+        assert_eq!(s.session(id).unwrap().violations, 3);
+    }
+
+    #[allow(non_upper_case_globals)]
+    const MessageType_PLAYER_STATE: u8 = sixm_proto::MessageType::PlayerState as u8;
+}

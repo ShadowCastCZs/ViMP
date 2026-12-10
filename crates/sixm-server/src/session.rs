@@ -1,7 +1,7 @@
 //! Client sessions: state, bounded input queue, rate limiter.
 
 use sixm_movement::MoveInput;
-use sixm_proto::{PlayerInput, Snapshot, SnapshotAck};
+use sixm_proto::{PlayerInput, PlayerState, Snapshot, SnapshotAck};
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ impl fmt::Display for SessionId {
 }
 
 /// Per-session limits. Values are hypotheses until M7 benchmarks. 🧪
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SessionLimits {
     /// Validated commands waiting for the tick.
     pub inbox_capacity: usize,
@@ -74,6 +74,13 @@ pub struct SessionLimits {
     /// distance (bound on how long an entity in the AOI stays outdated, as
     /// far as the budget allows). 🧪
     pub max_stale: Duration,
+    /// Client movement (`PlayerState`) checks 🧪: horizontal speed on foot
+    /// and in a vehicle, vertical speed (falls), and slack for jitter and
+    /// rounding, in m/s and metres.
+    pub max_foot_speed: f32,
+    pub max_vehicle_speed: f32,
+    pub max_vertical_speed: f32,
+    pub movement_slack_m: f32,
 }
 
 impl Default for SessionLimits {
@@ -97,6 +104,10 @@ impl Default for SessionLimits {
             delta_history_entities: 4096,
             snapshot_budget_bps: 12_000,
             max_stale: Duration::from_secs(1),
+            max_foot_speed: 12.0,
+            max_vehicle_speed: 90.0,
+            max_vertical_speed: 60.0,
+            movement_slack_m: 1.0,
         }
     }
 }
@@ -231,7 +242,7 @@ impl TokenBucket {
 }
 
 /// A validated request from a client, ready for the tick. Never a result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Client completed the version check and asks to join the world.
     Join,
@@ -240,6 +251,9 @@ pub enum Command {
     Ack(SnapshotAck),
     /// Inputs not seen before, already range- and sequence-checked.
     Input(InputBatch),
+    /// Client-reported character state (structure and order checked;
+    /// movement is checked by the tick against the last accepted state).
+    State(PlayerState),
 }
 
 /// Fresh inputs from one `PlayerInput`, fixed size (no allocation).
@@ -333,6 +347,12 @@ pub struct Session {
     max_input_seq_gap: u32,
     /// Newest input applied by the tick; sent back in snapshots.
     pub last_processed_input: Option<u32>,
+    /// Movement authority of this session (server policy, copied at connect).
+    pub client_movement: bool,
+    /// Newest `PlayerState` sequence number received (validation input).
+    pub last_state_seq: Option<u32>,
+    /// Tick of the last accepted `PlayerState` (movement check baseline).
+    pub last_state_tick: Option<u64>,
     /// Sent snapshots usable as delta bases, oldest first; at most
     /// `delta_history` entries, none older than the newest ack.
     sent_views: VecDeque<SentView>,
@@ -363,6 +383,9 @@ impl Session {
             pending_inputs: VecDeque::with_capacity(limits.max_pending_inputs),
             max_pending_inputs: limits.max_pending_inputs,
             max_input_seq_gap: limits.max_input_seq_gap,
+            client_movement: false,
+            last_state_seq: None,
+            last_state_tick: None,
             sent_views: VecDeque::new(),
             delta_history: limits
                 .delta_history

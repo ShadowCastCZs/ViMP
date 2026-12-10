@@ -1,0 +1,32 @@
+# Schopnosti herního adaptéru (spike S1)
+
+**Stav:** rozpracováno · **Datum:** 10. 12. 2026 · **Cíl:** Xbox Series build hry 1.0.2.1 (PE timestamp 1794606036) spuštěný na PC vrstvou LarpCity v1.2.4–1.3.0 (GPL-3.0). Darner a VIctory jsou jiné vrstvy téhož druhu; netestováno.
+
+## Jak se adaptér dostane do hry
+- LarpCity sám načítá `.dll`/`.asi` ze složky `Larp\mods` (bez proxy DLL). Rozhraní pro mody nemá (žádné callbacky, natives ani vstup) – vše si adaptér zajišťuje sám.
+- `sixm-game` (náš crate, `cdylib`): najde obraz hry (`larp-image-*.dll`, ≥ 64 MB), v `.text` podle `.pdata` najde obslužné funkce natives podle tvaru (kontrola `argc` → `js` → `mov r64, imm64` s 64bit ID), háčkem (`retour`) na `PLAYER_PED_ID` dostane tick ve skriptovém vlákně hry. Nezávislé na ViceHook; technika popsána ViceHookem (MIT), ID natives z jeho tabulky (CC BY 4.0, viz `crates/sixm-game/NOTICE.md`).
+- Kód ani data hry nejsou v repozitáři; jen jména a ID natives, které adaptér volá.
+
+## Tabulka schopností
+
+| Schopnost | Číst | Řídit | Ověřit | Stav | Důkaz |
+|---|---|---|---|---|---|
+| Načtení do hry, nalezení natives | – | – | ✅ | `supported` | sonda v1/v2: 6820 natives, 0 nejednoznačných, bez pádu |
+| Tick ve hře | ✅ | – | ✅ | `experimental` | hra ~25 fps (19–60) na testovacím PC; tick v prvním skriptovém vlákně snímku pokryje 82 % snímků (21,8/s), pevné vlákno jen 50 %; cena ticku ≤ 31 µs |
+| Pozice a pohyb hráče | ✅ | ✅ | ✅ | `supported` (čtení), `experimental` (zápis) | `GET_ENTITY_COORDS` → vektor 2 buňky (x, y v první, z ve druhé), ověřeno při chůzi a jízdě; `SET_ENTITY_COORDS` nastaví x, y přesně, z o ~1 m výš (posun kořene) → `SET_ENTITY_COORDS_NO_OFFSET` neověřen |
+| Natočení | ✅ | ✅ | ✅ | `supported` | `GET`/`SET_ENTITY_HEADING` v radiánech 0–2π, zápis přečten zpět přesně |
+| Zdraví / poškození | ✅ | ✅ | ✅ | `supported` (hodnota), `unavailable` (zdroj poškození) | `GET`/`SET_ENTITY_HEALTH` ověřeno (120 → 90 → zpět); kdo a čím poškodil: natives existují (`HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY`), neověřeno |
+| Inventář / zbraně | ? | ? | ✗ | `unavailable` | 49 natives zbraní/nábojů v tabulce, nic neověřeno |
+| Vznik a zánik entit | ✗ | ✗ | ✗ | `experimental` | žádný `CREATE_PED`; vznik jen asynchronními `VI_CREATE_*_ASYNC`, výsledek drží engine (připnutí přes interní adresy enginu podle ViceHook `docs/SPAWNING.md`), model = MurmurHash3 jména; neověřeno |
+| NPC (stav, řízení) | ? | ? | ✗ | `unavailable` | 126 natives `TASK_*` apod., nic neověřeno |
+| Vozidla | ? | ? | ✗ | `unavailable` | 237 natives, nic neověřeno |
+| Vstup hráče | ? | ? | ✗ | `unavailable` | `IS_CONTROL_PRESSED`, `GET_CONTROL_NORMAL` v tabulce; neověřeno |
+| Události | ✗ | ✗ | ✗ | `unavailable` | jen UI a „shocking“ události; herní události (zásah, smrt) zjišťovat polováním stavu |
+| Čas / tick | ✅ | ? | ✅ | `supported` (čtení) | `GET_GAME_TIMER` (ms), `GET_FRAME_COUNT`; `SET_CLOCK_TIME` neověřen |
+| Perzistence | – | – | – | `unavailable` | hra offline; perzistence jen na straně serveru |
+| Síťový režim hry | ✗ | ✗ | ✗ | `unavailable` | Xbox build bez online; multiplayer jen naším jádrem |
+
+## Zjištění důležitá pro architekturu
+1. **Fyzika a kolize jsou jen ve hře.** Server nemá mapu, kolize ani terén, takže nemůže pohyb simulovat sám (dnešní M4 předpokládá serverovou simulaci po rovině). → otevřená otázka v `ROADMAP › Rozhodnutí`.
+2. **Tick klienta je pod 30 Hz** (hra na testovacím PC ~25 fps, adaptér pokryje ~82 % snímků) – klient musí snést nepravidelný tick; server 30 Hz zůstává.
+3. **Vznik postav vyžaduje interní funkce enginu** (adresy závislé na buildu) – každý build hry = nová kalibrace.

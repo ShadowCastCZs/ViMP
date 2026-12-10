@@ -1,0 +1,40 @@
+[package]
+name = "sixm-game"
+description = "6M game adapter for the Xbox Series build under LarpCity: in-process DLL (spike S1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib: the DLL LarpCity loads from its mods folder; rlib: tests.
+crate-type = ["cdylib", "rlib"]
+
+# Only the game-facing FFI needs unsafe (ROADMAP › Rozhodnutí: unsafe v
+# sixm-game); everything else is safe and testable on any platform.
+[target.'cfg(windows)'.dependencies]
+retour = "0.3"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+# Own lints instead of `workspace = true`: the workspace forbids unsafe,
+# which cannot be relaxed; here it is denied except in `ffi`.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"

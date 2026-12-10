@@ -17,6 +17,7 @@ pub enum MessageType {
     Snapshot = 4,
     SnapshotAck = 5,
     PlayerInput = 6,
+    PlayerState = 7,
 }
 
 impl MessageType {
@@ -28,6 +29,7 @@ impl MessageType {
         Self::Snapshot,
         Self::SnapshotAck,
         Self::PlayerInput,
+        Self::PlayerState,
     ];
 
     pub const fn from_u8(value: u8) -> Option<Self> {
@@ -38,6 +40,7 @@ impl MessageType {
             4 => Some(Self::Snapshot),
             5 => Some(Self::SnapshotAck),
             6 => Some(Self::PlayerInput),
+            7 => Some(Self::PlayerState),
             _ => None,
         }
     }
@@ -45,13 +48,17 @@ impl MessageType {
     pub const fn channel(self) -> Channel {
         match self {
             Self::Hello | Self::Welcome | Self::Disconnect => Channel::Stream,
-            Self::Snapshot | Self::SnapshotAck | Self::PlayerInput => Channel::Datagram,
+            Self::Snapshot | Self::SnapshotAck | Self::PlayerInput | Self::PlayerState => {
+                Channel::Datagram
+            }
         }
     }
 
     pub const fn direction(self) -> Direction {
         match self {
-            Self::Hello | Self::SnapshotAck | Self::PlayerInput => Direction::ClientToServer,
+            Self::Hello | Self::SnapshotAck | Self::PlayerInput | Self::PlayerState => {
+                Direction::ClientToServer
+            }
             Self::Welcome | Self::Disconnect | Self::Snapshot => Direction::ServerToClient,
         }
     }
@@ -65,6 +72,7 @@ impl MessageType {
             Self::Snapshot => Snapshot::MAX_PAYLOAD,
             Self::SnapshotAck => SnapshotAck::MAX_PAYLOAD,
             Self::PlayerInput => PlayerInput::MAX_PAYLOAD,
+            Self::PlayerState => PlayerState::MAX_PAYLOAD,
         }
     }
 }
@@ -535,5 +543,64 @@ impl Message for PlayerInput {
             .as_slice()
             .iter()
             .try_for_each(InputCmd::validate)
+    }
+}
+
+/// Client → server, unreliable datagram (protocol v8): the game's own state
+/// of the sender's character, for servers running `client_movement` (the
+/// game has the physics and collisions, the server does not; ROADMAP ›
+/// Rozhodnutí: autorita nad pohybem). A claim, not a result: the server's
+/// validation layer checks order, rate, bounds and speed against the last
+/// accepted state and keeps that one if the claim fails.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlayerState {
+    /// Increasing per session; older or repeated states are dropped.
+    pub seq: u32,
+    /// World position in metres; finite, within ±[`MAX_COORD`].
+    pub position: [f32; 3],
+    /// Metres per second; finite, each axis within ±[`PlayerState::MAX_SPEED`].
+    pub velocity: [f32; 3],
+    /// Radians, `0..=TAU` (as the game reports it).
+    pub heading: f32,
+    /// [`PlayerState::KNOWN_FLAGS`] only.
+    pub flags: u8,
+}
+
+impl PlayerState {
+    /// The character drives a vehicle (higher speed limit; a claim the
+    /// server cannot verify yet).
+    pub const FLAG_IN_VEHICLE: u8 = 0b0000_0001;
+    pub const KNOWN_FLAGS: u8 = Self::FLAG_IN_VEHICLE;
+    /// Wire bound of a velocity axis (m/s); the server's limits are lower.
+    pub const MAX_SPEED: f32 = 200.0;
+    /// u32 varint (5) + 3 × f32 (12) + 3 × f32 (12) + f32 (4) + u8 (1).
+    pub const MAX_PAYLOAD: usize = 5 + 12 + 12 + 4 + 1;
+}
+
+impl Message for PlayerState {
+    const TYPE: MessageType = MessageType::PlayerState;
+
+    fn validate(&self) -> Result<(), ProtoError> {
+        if !self
+            .position
+            .iter()
+            .all(|c| c.is_finite() && c.abs() <= MAX_COORD)
+        {
+            return Err(ProtoError::InvalidField("position"));
+        }
+        if !self
+            .velocity
+            .iter()
+            .all(|c| c.is_finite() && c.abs() <= Self::MAX_SPEED)
+        {
+            return Err(ProtoError::InvalidField("velocity"));
+        }
+        if !(self.heading.is_finite() && (0.0..=std::f32::consts::TAU).contains(&self.heading)) {
+            return Err(ProtoError::InvalidField("heading"));
+        }
+        if self.flags & !Self::KNOWN_FLAGS != 0 {
+            return Err(ProtoError::InvalidField("flags"));
+        }
+        Ok(())
     }
 }

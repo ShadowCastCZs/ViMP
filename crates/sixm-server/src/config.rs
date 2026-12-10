@@ -38,6 +38,11 @@ pub struct ServerConfig {
     /// Benchmark world (`dev-insecure` only): spread entities over a square
     /// of this side (metres) and move them on circles. `None` = off.
     pub bench_area_m: Option<f32>,
+    /// Movement authority (ROADMAP › Rozhodnutí: autorita nad pohybem):
+    /// `true` = game clients report their character (`PlayerState`, checked
+    /// by the server), `false` = the server simulates `PlayerInput`.
+    /// Chosen by the server, never by the client.
+    pub client_movement: bool,
 }
 
 impl ServerConfig {
@@ -52,11 +57,12 @@ impl ServerConfig {
 
     /// Settings that a file and the environment can both set: (file key,
     /// environment variable).
-    pub const SETTINGS: [(&'static str, &'static str); 6] = [
+    pub const SETTINGS: [(&'static str, &'static str); 7] = [
         ("bind", "SIXM_BIND"),
         ("tick_rate_hz", "SIXM_TICK_RATE"),
         ("max_clients", "SIXM_MAX_CLIENTS"),
         ("aoi_radius_m", "SIXM_AOI_RADIUS"),
+        ("client_movement", "SIXM_CLIENT_MOVEMENT"),
         ("cert", "SIXM_CERT"),
         ("key", "SIXM_KEY"),
     ];
@@ -133,6 +139,13 @@ impl ServerConfig {
             "tick_rate_hz" => self.tick_rate_hz = value.parse().map_err(|_| parse_err())?,
             "max_clients" => self.max_clients = value.parse().map_err(|_| parse_err())?,
             "aoi_radius_m" => self.aoi_radius_m = value.parse().map_err(|_| parse_err())?,
+            "client_movement" => {
+                self.client_movement = match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(parse_err()),
+                }
+            }
             "cert" | "key" => {
                 if value.is_empty() {
                     return Err(parse_err());
@@ -194,6 +207,7 @@ impl Default for ServerConfig {
             key_path: None,
             aoi_radius_m: 150.0,
             bench_area_m: None,
+            client_movement: false,
         }
     }
 }
@@ -343,6 +357,28 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         ServerConfig::from_lookup(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn client_movement_is_off_by_default_and_strictly_parsed() {
+        assert!(!load(&[]).unwrap().client_movement);
+        assert!(
+            load(&[("SIXM_CLIENT_MOVEMENT", "true")])
+                .unwrap()
+                .client_movement
+        );
+        assert!(
+            !load(&[("SIXM_CLIENT_MOVEMENT", "false")])
+                .unwrap()
+                .client_movement
+        );
+        for bad in ["1", "yes", "TRUE", ""] {
+            assert_eq!(
+                load(&[("SIXM_CLIENT_MOVEMENT", bad)]),
+                Err(ConfigError::Parse("SIXM_CLIENT_MOVEMENT")),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

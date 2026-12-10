@@ -6,8 +6,8 @@
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME, StreamBuffer};
 use sixm_proto::{
     BoundedString, BoundedVec, Channel, Direction, Disconnect, DisconnectCode, EntityState, Hello,
-    InputCmd, MAX_COORD, MAX_QUANT, Message, MessageType, PlayerInput, ProtoError, QuantEntity,
-    Snapshot, SnapshotAck, Welcome, decode_frame, encode_frame,
+    InputCmd, MAX_COORD, MAX_QUANT, Message, MessageType, PlayerInput, PlayerState, ProtoError,
+    QuantEntity, Snapshot, SnapshotAck, Welcome, decode_frame, encode_frame,
 };
 
 /// Decodes `bytes` as whatever type the header names; mirrors the fuzz target.
@@ -20,6 +20,7 @@ fn decode_any(bytes: &[u8], channel: Channel, from: Direction) -> Result<(), Pro
         MessageType::Snapshot => frame.decode::<Snapshot>().map(drop),
         MessageType::SnapshotAck => frame.decode::<SnapshotAck>().map(drop),
         MessageType::PlayerInput => frame.decode::<PlayerInput>().map(drop),
+        MessageType::PlayerState => frame.decode::<PlayerState>().map(drop),
     }
 }
 
@@ -107,6 +108,17 @@ fn samples() -> Vec<(Vec<u8>, Channel, Direction)> {
                     PlayerInput::MAX_INPUTS
                 ])
                 .unwrap(),
+            }),
+            Channel::Datagram,
+            Direction::ClientToServer,
+        ),
+        (
+            encode(&PlayerState {
+                seq: u32::MAX,
+                position: [-MAX_COORD, MAX_COORD, -0.5],
+                velocity: [-PlayerState::MAX_SPEED, PlayerState::MAX_SPEED, 0.1],
+                heading: std::f32::consts::TAU,
+                flags: PlayerState::KNOWN_FLAGS,
             }),
             Channel::Datagram,
             Direction::ClientToServer,

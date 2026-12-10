@@ -12,7 +12,7 @@ use sixm_movement::{MoveParams, MoveState, step};
 use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME};
 use sixm_proto::{
     BoundedVec, Channel, Disconnect, EntityRef, EntityState, MAX_COORD, Message, PROTOCOL_VERSION,
-    QUANT_PER_M, QuantEntity, Snapshot, Welcome, encode_frame, quantize,
+    PlayerState, QUANT_PER_M, QuantEntity, Snapshot, Welcome, encode_frame, quantize,
 };
 
 use crate::aoi::SpatialGrid;
@@ -159,8 +159,9 @@ impl Server {
             .next_session
             .checked_add(1)
             .ok_or(ConnectError::ServerFull)?;
-        self.sessions
-            .insert(id, Session::new(id, &self.limits, now));
+        let mut session = Session::new(id, &self.limits, now);
+        session.client_movement = self.cfg.client_movement;
+        self.sessions.insert(id, session);
         Ok(id)
     }
 
@@ -191,6 +192,7 @@ impl Server {
                             | Rejection::AckRateLimited
                             | Rejection::InputRateLimited
                             | Rejection::InputStale
+                            | Rejection::StateStale
                     );
                 if datagram_over_budget {
                     self.datagram_drops = self.datagram_drops.saturating_add(1);
@@ -255,6 +257,17 @@ impl Server {
                 let Some(cmd) = session.inbox.pop() else {
                     break;
                 };
+                if let Command::State(state) = &cmd {
+                    if !accept_state(&mut self.world, session, state, ctx, &self.limits) {
+                        self.rejections = self.rejections.saturating_add(1);
+                        let score = session.add_violation(now);
+                        tracing::debug!(session = %session.id, "player state rejected: impossible movement");
+                        if score > self.limits.max_violations {
+                            session.disconnect(DisconnectReason::TooManyViolations);
+                        }
+                    }
+                    continue;
+                }
                 if let Command::Input(batch) = &cmd {
                     let dropped = session.queue_inputs(batch);
                     self.input_overflows = self
@@ -465,7 +478,7 @@ impl Server {
             .filter(|(_, e)| {
                 e.owner
                     .and_then(|owner| self.sessions.get(&owner))
-                    .is_none_or(|s| s.last_processed_input.is_none())
+                    .is_none_or(|s| s.last_processed_input.is_none() && s.last_state_seq.is_none())
             })
             .map(|(id, _)| id)
             .collect();
@@ -1110,6 +1123,45 @@ fn quant_entity_size(e: &QuantEntity) -> usize {
             .sum::<usize>()
 }
 
+/// Applies a client-reported state if the movement since the last accepted
+/// one is possible (ROADMAP › Rozhodnutí: autorita nad pohybem); otherwise
+/// the character stays and `false` is returned (a violation). The first
+/// state after joining places the character freely (the game decides where
+/// the story character is; server-chosen spawn comes with M8).
+fn accept_state(
+    world: &mut EntityRegistry<Entity>,
+    session: &mut Session,
+    state: &PlayerState,
+    ctx: ApplyCtx,
+    limits: &SessionLimits,
+) -> bool {
+    let Some(entity) = session.entity.and_then(|id| world.get_mut(id)) else {
+        return true; // nothing to move (left the world): not the client's fault
+    };
+    if let Some(since) = session.last_state_tick {
+        let ticks = ctx.tick.saturating_sub(since).max(1);
+        #[allow(clippy::cast_precision_loss)] // tick gaps stay small
+        let dt = ticks as f32 / f32::from(ctx.tick_rate_hz.max(1));
+        let in_vehicle = state.flags & PlayerState::FLAG_IN_VEHICLE != 0;
+        let horizontal = if in_vehicle {
+            limits.max_vehicle_speed
+        } else {
+            limits.max_foot_speed
+        };
+        let [x0, y0, z0] = entity.position;
+        let [x1, y1, z1] = state.position;
+        let moved_h = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+        let moved_v = (z1 - z0).abs();
+        let slack = limits.movement_slack_m;
+        if moved_h > horizontal * dt + slack || moved_v > limits.max_vertical_speed * dt + slack {
+            return false;
+        }
+    }
+    entity.position = state.position;
+    session.last_state_tick = Some(ctx.tick);
+    true
+}
+
 /// Applies one validated command. The only place commands change the world.
 /// Returns the `Welcome` to send when a client joined.
 fn apply(
@@ -1123,8 +1175,8 @@ fn apply(
             session.record_ack(ack);
             None
         }
-        // Queued in the tick loop (it counts overflows).
-        Command::Input(_) => None,
+        // Handled in the tick loop (overflow counts, movement violations).
+        Command::Input(_) | Command::State(_) => None,
         Command::Join => {
             if session.state != SessionState::Joining {
                 return None;

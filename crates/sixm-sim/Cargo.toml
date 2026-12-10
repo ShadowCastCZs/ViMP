@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 sixm-client.workspace = true
 sixm-proto.workspace = true
+sixm-movement.workspace = true
 rcgen.workspace = true
 rustls-pki-types.workspace = true
 tokio.workspace = true

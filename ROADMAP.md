@@ -84,6 +84,8 @@ Herní adaptér (dle S1), resources a sandbox (P2), admin panel (RBAC, MFA, audi
 | Bezpečnost | fuzz dekodéru, malformované/obří pakety, replay, rate limity, oprávnění (od M2, plně do M8) |
 
 ## 🎯 Aktuální úloha pro agenta: Úloha 3 (M4 – vstupy, predikce, reconciliation)
+**Úloha 3 je hotová** 2026-12-10: akceptace M4 splněna (0 korekcí bez ztráty i při 5 % ztrátě, při 20 % 0,1 % korekcí s p99 0,45 m bez skoků, upload 2,1–2,7 kB/s; čísla ve `STATUS.md`). Další úlohu vybrat podle priorit.
+
 **Hotovo:** Úloha 1 (tenký řez M0–M3, 2026-12-09) a Úloha 2 (brány M0–M3: ack snapshotů, `Transport` trait, reconnect a retry handshaku, model hrozeb v1, konfigurační soubor, oprava H4; 2026-12-10).
 
 Cíl: klient poprvé ovlivní svět, a to **jen vstupy** (směr a tlačítka), nikdy pozicí. Server simuluje pohyb ze vstupů, klient týmž kódem predikuje a podle `last_processed_input` dělá reconciliation.
@@ -91,7 +93,7 @@ Cíl: klient poprvé ovlivní svět, a to **jen vstupy** (směr a tlačítka), n
 2. ✅ **Zpráva `PlayerInput` (protokol v5, skill `new-message`):** datagram klient → server s `input_seq` a několika posledními vstupy pro odolnost proti ztrátě; `Snapshot` nese `last_processed_input` pro příjemce. Max. velikost, validace rozsahů, staré a přeskakující `input_seq`, negativní testy, fuzz. Změna protokolu → nejsilnější model.
 3. ✅ **Server simuluje ze vstupů:** omezená vstupní fronta na session (hotová v kroku 2), jeden vstup na tick, chybějící vstup = žádný pohyb; limity rychlosti po typech zpráv (datagramy hotové v kroku 2) a **skórování porušení v čase** (SECURITY §6/§8 P1, H3, H16), protože vstup je první častá zpráva měnící stav.
 4. ✅ **Klient: predikce a reconciliation:** omezená historie nepotvrzených vstupů, přehrání od potvrzeného stavu, vyhlazení korekce (malé plynule, velké skokem); testy se skriptovaným serverem.
-5. **Měření a akceptace (`sixm-sim`):** simulovaní klienti posílají vstupy; měřit velikost korekcí a jejich výskyt, upload B/s (rozpočet 5 kB/s) a tick time při 64 klientech, přes proxy při ztrátě 0/5/20 % a RTT ~100 ms. Hypotéza 🧪: bez ztráty žádné korekce (deterministická shoda), při 5 % ztrátě p99 korekce ≤ 0,5 m.
+5. ✅ **Měření a akceptace (`sixm-sim`):** simulovaní klienti posílají vstupy; měřit velikost korekcí a jejich výskyt, upload B/s (rozpočet 5 kB/s) a tick time při 64 klientech, přes proxy při ztrátě 0/5/20 % a RTT ~100 ms. Hypotéza 🧪: bez ztráty žádné korekce (deterministická shoda), při 5 % ztrátě p99 korekce ≤ 0,5 m.
 
 Mimo rozsah: kolize, fyzika, vozidla, lag compensation (střelba), delty a grid (M5). Stále **žádný** launcher, scripting runtime, NPC AI, admin panel ani herní hooky. Hotovo = splněno Definition of done z `AGENTS.md`.
 

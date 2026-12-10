@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use sixm_client::predict::{Predictor, Reconciled, Smoothing};
 use sixm_client::{ClientConfig, ClientError, RetryPolicy, connect_with_retry_observed};
+use sixm_movement::MoveInput;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -176,13 +178,58 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
         for mut conn in connections {
             receivers.push(tokio::spawn(async move {
                 let tick_rate = conn.welcome.tick_rate_hz;
+                let own = (conn.welcome.entity_index, conn.welcome.entity_generation);
                 let mut trace = ClientTrace::default();
                 let mut rejected = 0u64;
                 let mut acks = sixm_client::interp::SnapshotBuffer::new(64);
                 let mut last_acked = None;
+                // Local player: inputs at the tick rate through the predictor
+                // (Úloha 3, krok 5).
+                let mut predictor = sixm_movement::MoveParams::for_tick_rate(tick_rate)
+                    .map(|p| Predictor::new(p, Smoothing::default()));
+                let period = Duration::from_nanos(1_000_000_000 / u64::from(tick_rate.max(1)));
+                let mut next_input = tokio::time::Instant::now();
+                // Until the server applies the first input, the bench world
+                // (not the player) moves the entity: those differences are
+                // not prediction errors and are not counted.
+                let mut controlled = false;
+                let mut input_tick = 0u64;
                 while t0.elapsed() < window {
-                    match conn.raw.recv_snapshot(&mut rejected).await {
+                    if tokio::time::Instant::now() >= next_input {
+                        next_input += period;
+                        if let Some(p) = predictor.as_mut()
+                            && let Some(msg) = p.tick(bot_input(own.0, input_tick))
+                        {
+                            let _ = conn.raw.send_input(&msg);
+                        }
+                        input_tick = input_tick.saturating_add(1);
+                        continue;
+                    }
+                    let received = tokio::time::timeout_at(
+                        next_input,
+                        conn.raw.recv_snapshot(&mut rejected),
+                    )
+                    .await;
+                    let Ok(received) = received else {
+                        continue; // time for the next input
+                    };
+                    match received {
                         Ok((snap, len)) => {
+                            let outcome = predictor
+                                .as_mut()
+                                .and_then(|p| p.reconcile_snapshot(&snap, own));
+                            if let Some(Reconciled::Applied { error_m, snapped }) = outcome {
+                                if controlled
+                                    && error_m > 0.0
+                                    && trace.errors.len() < MAX_ERRORS_KEPT
+                                {
+                                    trace.errors.push(error_m);
+                                    trace.snaps = trace.snaps.saturating_add(u64::from(snapped));
+                                }
+                                if snap.last_processed_input.is_some() {
+                                    controlled = true;
+                                }
+                            }
                             acks.insert(&snap);
                             if let Some(ack) = acks.ack()
                                 && last_acked != Some(ack.last_tick)
@@ -201,6 +248,10 @@ fn clients(count: Option<&String>, addr: Option<&String>) -> Result<(), String> 
                     }
                 }
                 trace.rejected = rejected;
+                if let Some(p) = predictor.as_ref() {
+                    trace.reconciles = p.stats().reconciles;
+                    trace.unconfirmed = p.unconfirmed();
+                }
                 trace.rtt = conn.raw.rtt();
                 trace.tick_rate = tick_rate;
                 conn.raw.close().await;
@@ -229,8 +280,34 @@ struct Arrival {
     part_count: u8,
 }
 
+/// Correction samples kept per client (bounded memory on long runs).
+const MAX_ERRORS_KEPT: usize = 100_000;
+
+/// Deterministic bot stick: a new direction every 2 s, sprint every third
+/// segment, standing still every fifth.
+fn bot_input(seed: u32, tick: u64) -> MoveInput {
+    let segment = tick / 60;
+    let h = (u64::from(seed) ^ segment.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    if segment % 5 == 4 {
+        return MoveInput::idle();
+    }
+    let axis = |v: u64| i8::try_from(i64::try_from(v % 255).unwrap_or(0) - 127).unwrap_or(0);
+    let flags = if segment.is_multiple_of(3) {
+        MoveInput::FLAG_SPRINT
+    } else {
+        0
+    };
+    MoveInput::new(axis(h >> 20), axis(h >> 40), flags).unwrap_or_default()
+}
+
 #[derive(Debug, Default)]
 struct ClientTrace {
+    /// Non-zero prediction corrections (metres).
+    errors: Vec<f32>,
+    snaps: u64,
+    reconciles: u64,
+    unconfirmed: usize,
     arrivals: Vec<Arrival>,
     bytes: u64,
     rejected: u64,
@@ -308,6 +385,27 @@ fn report(traces: &[ClientTrace], window: Duration) {
     println!(
         "interpolation holds (render past newest snapshot): {}",
         holds.join(", ")
+    );
+    let reconciles: u64 = traces.iter().map(|t| t.reconciles).sum();
+    let snaps: u64 = traces.iter().map(|t| t.snaps).sum();
+    let mut errors: Vec<f32> = traces
+        .iter()
+        .flat_map(|t| t.errors.iter().copied())
+        .collect();
+    let corrections = errors.len();
+    let share = if reconciles == 0 {
+        0.0
+    } else {
+        corrections as f64 * 100.0 / reconciles as f64
+    };
+    let (e50, e99) = (
+        pct(&mut errors, 50).unwrap_or(0.0),
+        pct(&mut errors, 99).unwrap_or(0.0),
+    );
+    let emax = errors.last().copied().unwrap_or(0.0);
+    let unconfirmed_max = traces.iter().map(|t| t.unconfirmed).max().unwrap_or(0);
+    println!(
+        "prediction: {corrections} corrections in {reconciles} reconciles ({share:.3} %), size p50 {e50:.3} m, p99 {e99:.3} m, max {emax:.3} m, snaps {snaps}, unconfirmed at end max {unconfirmed_max}"
     );
 }
 

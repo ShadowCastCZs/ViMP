@@ -706,6 +706,7 @@ dependencies = [
  "rcgen",
  "rustls-pki-types",
  "sixm-client",
+ "sixm-movement",
  "sixm-proto",
  "tokio",
 ]

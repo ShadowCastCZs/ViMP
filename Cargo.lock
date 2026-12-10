@@ -667,6 +667,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sixm-movement"
+version = "0.1.0"
+dependencies = [
+ "sixm-proto",
+]
+
+[[package]]
 name = "sixm-proto"
 version = "0.1.0"
 dependencies = [

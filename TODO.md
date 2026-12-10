@@ -3,6 +3,7 @@
 
 ## Teď (Úloha 3 = M4, kroky v ROADMAP)
 - [ ] Opuštěný pokus o handshake (klient to vzdal, jeho close se ztratil) drží slot do idle timeoutu (10 s) → u plného serveru `ServerFull`. Řešení: převzetí session podle identity hráče (až bude identita) nebo kratší timeout pro neaktivní spojení
+- [ ] `f32` daleko od počátku: při 1 000 km je krok `f32` 6 cm (pohyb za tick 17 cm) → souřadnice relativně k buňce s gridem (M5)
 - [ ] M7: zátěžový test přes skutečnou síť (úzké hrdlo, burst ztráty, Linux server) – co spike neověřil
 - [ ] M5: grid místo O(n²) průchodu AOI; delty + kvantizace (64 klientů v jednom bodě = 28,5 kB/s > 20 kB/s)
 - [ ] Profil `perf` + `dev-insecure` není release, ale binárka s test tokenem nesmí na veřejný server (SECURITY §3)

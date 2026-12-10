@@ -9,7 +9,7 @@
 - **Krok 5 (dříve):** `TrafficReport` (B/s na klienta UDP + data, RTT, ztráty), kontrola rozpočtů, řádek `METRICS`, `connect_with_retry`, profil `perf`.
 - **Krok 6 (dříve):** AOI poloměr 150 m 🧪, snapshot pro každou session zvlášť, `bench_world` za `dev-insecure`.
 - **Krok 7:** fuzz target `fuzz/decode` (cargo-fuzz, všechny typy zpráv, oba kanály, skládání streamu) – lokálně 120 s, ~2 mil. vstupů, bez pádu; CI job `fuzz` 60 s; testy chybných/neúplných/příliš velkých paketů pro všechny typy (`proto/tests/malformed.rs`) a test útočícího klienta přes QUIC (soused bez výpadku snapshotů); mapa testů na požadavky v `docs/security-tests.md`
-- **Testy:** 97 výchozí, 146 s `--all-features`
+- **Testy:** 105 výchozí, 154 s `--all-features`
 - **Rozděláno:** –
 - **Blokátory:** –
 - **Spike transportu (ADR-0001):** `sixm-sim proxy` (ztráta, zpoždění, jitter) + měření na klientovi; QUIC potvrzen: doručení 99/95/80 % při ztrátě 1/5/20 %, interpolace 4 ticky ≤ 0,04 % zastavení do 5 %, režie ~20–40 B/datagram, paměť stabilní 13 MB; při 20 % ztrátě 1–3 z 64 nedokončí handshake do 5 s. Podrobně v ADR-0001 › Výsledek spiku
@@ -19,7 +19,7 @@
 - **Úloha 2, krok 4 (model hrozeb v1):** `SECURITY.md` §1 podle skutečného jádra: aktiva, 4 vrstvy hranice důvěry s limity, aktéři, 16 hrozeb s ochranou v kódu a zbytkovým rizikem (odkazy do TODO), předpoklady. Nové zjištění: plná společná fronta do ticku může odpojit poctivého klienta (H4, TODO)
 - **Oprava H4 (bezpečnost):** hluční klienti mohli zaplnit společnou frontu do ticku a odpojit poctivého klienta při handshaku (regresní test to před opravou potvrdil). Teď má každé spojení kvótu 32 rámců (semafor), součet kvót se do fronty vejde (`NetLimits::validate` při startu); nad kvótou se datagramy zahodí a stream čeká. Výkon beze změny (64 klientů: tick p99 96 µs, down 3,8 kB/s, up 1,4 kB/s)
 - **Úloha 2, krok 5 (konfigurační soubor):** `SIXM_CONFIG` = plochá podmnožina TOML, vlastní parser bez závislosti (max. 16 KiB, neznámý/opakovaný klíč, tajemství v souboru a chybná syntaxe = chyba s číslem řádku, bez opakování obsahu); výchozí hodnoty < soubor < env, stejná validace (loopback); relativní cesty od složky souboru; vzor `config/server.example.toml` (test ověřuje, že odpovídá výchozím hodnotám)
-- **Úloha 2 hotová.** **Zvolena Úloha 3 (M4: vstupy, predikce, reconciliation)**, kroky v ROADMAP. **Další krok:** Úloha 3, krok 1 (sdílený pohybový kód)
+- **Úloha 2 hotová.** **Zvolena Úloha 3 (M4: vstupy, predikce, reconciliation)**, kroky v ROADMAP. **Krok 1 hotový:** crate `sixm-movement` (`MoveInput` jen přes validující konstruktor, `MoveParams` od serveru, `step` bez panic i při chybných parametrech), 8 testů vč. zlatého testu bitové shody (debug = release na Windows; Linux ověří CI). **Další krok:** Úloha 3, krok 2 (`PlayerInput`, protokol v5)
 - **Benchmark AOI (profil `perf`, loopback, 64 klientů, poloměr 150 m, entity se pohybují):**
   | Rozmístění | tick p95 / p99 | down UDP na klienta průměr / max | z toho data |
   |---|---|---|---|

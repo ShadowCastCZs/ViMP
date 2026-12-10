@@ -662,6 +662,7 @@ dependencies = [
  "quinn",
  "rustls",
  "rustls-pki-types",
+ "sixm-movement",
  "sixm-proto",
  "tokio",
 ]

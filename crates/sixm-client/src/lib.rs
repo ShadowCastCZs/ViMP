@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod interp;
+pub mod predict;
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};

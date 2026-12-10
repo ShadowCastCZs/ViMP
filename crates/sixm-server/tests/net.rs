@@ -822,3 +822,54 @@ fn client_streams_inputs_over_quic() {
     assert_eq!(state.input_overflows(), 0);
     assert_eq!(snapshot_after, Some(59));
 }
+
+/// Úloha 3: client prediction against the real server over QUIC. Server
+/// and client run the same `step`, so on loopback (no loss) there is not a
+/// single correction.
+#[test]
+fn prediction_matches_the_real_server() {
+    use sixm_client::predict::{Predictor, Smoothing};
+    use sixm_movement::{MoveInput, MoveParams};
+    let cert = dev_cert();
+    let server = start(&cert, SessionLimits::default());
+    let cfg = client_cfg(server.local_addr(), &cert, TOKEN);
+    let rt = runtime();
+    let stats = rt.block_on(async {
+        let mut conn = connect(&cfg).await.unwrap();
+        let own = (conn.welcome.entity_index, conn.welcome.entity_generation);
+        let params = MoveParams::for_tick_rate(conn.welcome.tick_rate_hz).unwrap();
+        let mut predictor = Predictor::new(params, Smoothing::default());
+        let mut rejected = 0;
+        for i in 0..120i32 {
+            // Circle-ish stick motion with sprint every other second.
+            let x = i8::try_from((i * 7) % 255 - 127).unwrap();
+            let y = i8::try_from((i * 13) % 255 - 127).unwrap();
+            let flags = if (i / 30) % 2 == 0 {
+                MoveInput::FLAG_SPRINT
+            } else {
+                0
+            };
+            let input = predictor
+                .tick(MoveInput::new(x, y, flags).unwrap())
+                .unwrap();
+            conn.raw.send_input(&input).unwrap();
+            // Paced by the server: one snapshot per tick.
+            let (snap, _) = conn.raw.recv_snapshot(&mut rejected).await.unwrap();
+            predictor.reconcile_snapshot(&snap, own);
+        }
+        // Let the last inputs come back confirmed.
+        for _ in 0..30 {
+            let (snap, _) = conn.raw.recv_snapshot(&mut rejected).await.unwrap();
+            predictor.reconcile_snapshot(&snap, own);
+        }
+        conn.raw.close().await;
+        (predictor.stats(), predictor.unconfirmed())
+    });
+    drop(rt);
+    let state = server.shutdown().unwrap();
+    let (stats, unconfirmed) = stats;
+    assert!(stats.reconciles > 100, "{stats:?}");
+    assert_eq!(stats.corrections, 0, "{stats:?}");
+    assert_eq!(unconfirmed, 0, "every input confirmed");
+    assert_eq!(state.rejections(), 0);
+}

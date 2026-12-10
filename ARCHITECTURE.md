@@ -43,7 +43,7 @@ Synchronizovat hráče a entity s nízkou latencí, omezeným provozem a předv�
 ## 4. Synchronizační model
 - **Server-authoritative:** zdraví, inventář, výsledky interakcí, potvrzený stav entit, ekonomika.
 - **Vstupy s číslem sekvence:** klient posílá vstupní příkazy s `input_seq`. Snapshot nese `last_processed_input`, podle něj klient provede reconciliation.
-- **Client-side prediction:** lokální hráč reaguje okamžitě. Server potvrdí nebo koriguje. Korekce se vyhlazuje, aby neškubala. Pro dobré predikce musí klient a server sdílet stejný pohybový kód.
+- **Client-side prediction:** lokální hráč reaguje okamžitě. Server potvrdí nebo koriguje. Korekce se vyhlazuje, aby neškubala. Klient a server sdílejí pohybový kód (`sixm-movement`, bitově deterministický). Klient (`sixm-client::predict`) drží max. 128 nepotvrzených vstupů, po snapshotu přehraje nepotvrzené od serverové pozice; rozdíl se zobrazí jako posun, který se každý tick zmenší na 70 % (pod 1 mm zmizí), rozdíl ≥ 2 m se provede skokem 🧪. Bez ztráty vstupů nevzniká žádná korekce (ověřeno i proti serveru přes QUIC).
 - **Interpolace:** vzdálené entity se zobrazují z bufferu snapshotů se zpožděním 4 snapshot intervaly (≈ 133 ms při 30 Hz; simulace i spike ADR-0001: ≤ 0,04 % zastavení do 5 % ztráty, 0,7 % při 20 %) 🧪 do M7. Extrapolace jen omezeně.
 - **Čas:** všechny zprávy nesou číslo ticku. Klient odhaduje serverový tick z RTT.
 - **Entity ID:** `index + generation`, aby nešlo omylem (nebo úmyslně) adresovat znovu použité ID.

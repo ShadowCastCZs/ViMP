@@ -1,6 +1,6 @@
 [package]
 name = "sixm-client"
-description = "6M client core: QUIC connection and handshake"
+description = "6M client core: QUIC connection, handshake, interpolation and prediction"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 sixm-proto.workspace = true
+sixm-movement.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

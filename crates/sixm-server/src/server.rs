@@ -13,6 +13,7 @@ use sixm_proto::frame::{MAX_DATAGRAM_FRAME, MAX_STREAM_FRAME};
 use sixm_proto::{
     BoundedVec, Channel, Disconnect, EntityRef, EntityState, MAX_COORD, Message, PROTOCOL_VERSION,
     PlayerState, QUANT_PER_M, QuantEntity, Snapshot, Welcome, encode_frame, quantize,
+    quantize_heading,
 };
 
 use crate::aoi::SpatialGrid;
@@ -40,6 +41,9 @@ pub const TICK_WINDOW: usize = 300;
 pub struct Entity {
     pub owner: Option<SessionId>,
     pub position: [f32; 3],
+    /// Facing in radians (game convention: 0 faces +y, counter-clockwise),
+    /// from `PlayerState` or the direction of simulated movement.
+    pub heading: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +379,11 @@ impl Server {
             .collect();
         // Quantized once per tick, not once per viewer (protocol v6).
         let all_q: Vec<Option<[i32; 3]>> = all.iter().map(|s| quantize_point(s.position)).collect();
+        let all_h: Vec<u8> = self
+            .world
+            .iter()
+            .map(|(_, e)| quantize_heading(e.heading))
+            .collect();
         let radius = self.cfg.aoi_radius_m;
         let grid = SpatialGrid::build(all.iter().map(|s| s.position), radius);
         let mut candidates = Vec::new();
@@ -421,6 +430,7 @@ impl Server {
                 Some(SentEntity {
                     key: SentEntity::key_of(s.entity_index, s.entity_generation),
                     q,
+                    heading: all_h.get(*i).copied().unwrap_or(0),
                     sent_tick: tick,
                 })
             }));
@@ -519,7 +529,7 @@ impl Server {
             if let Some(e) = self.world.get_mut(entity) {
                 // `step` clamps to the world limit, so the position stays
                 // encodable.
-                e.position = step(
+                let next = step(
                     MoveState {
                         position: e.position,
                     },
@@ -527,6 +537,11 @@ impl Server {
                     &params,
                 )
                 .position;
+                let (dx, dy) = (next[0] - e.position[0], next[1] - e.position[1]);
+                if dx != 0.0 || dy != 0.0 {
+                    e.heading = (-dx).atan2(dy).rem_euclid(std::f32::consts::TAU);
+                }
+                e.position = next;
             }
         }
     }
@@ -914,14 +929,14 @@ fn plan_changes(
             .next_if(|p| p.key == e.key)
             .filter(|p| base_tick.is_none_or(|t| p.sent_tick > t));
         let repeat = match in_last {
-            Some(p) if in_base.is_none_or(|b| b.q != p.q) => {
+            Some(p) if in_base.is_none_or(|b| !b.same_state(p)) => {
                 let Some(change) = change_to(p, in_base) else {
                     continue;
                 };
                 if let Some(slot) = carried.get_mut(i) {
                     *slot = Some(*p);
                 }
-                if p.q == e.q {
+                if p.same_state(e) {
                     push(changes, &mut used, change); // the repeat is the current value
                     continue;
                 }
@@ -931,7 +946,7 @@ fn plan_changes(
             }
             _ => None,
         };
-        if repeat.is_none() && in_base.is_some_and(|b| b.q == e.q) {
+        if repeat.is_none() && in_base.is_some_and(|b| b.same_state(e)) {
             continue;
         }
         let Some(change) = change_to(e, in_base) else {
@@ -1034,6 +1049,7 @@ fn quant(e: &SentEntity, from: [i32; 3]) -> Option<QuantEntity> {
         entity_index: e.index(),
         entity_generation: e.generation(),
         offset: [dx, dy, dz],
+        heading: e.heading,
     })
 }
 
@@ -1127,7 +1143,8 @@ fn varint_len(v: u64) -> usize {
     bits.div_ceil(7) as usize
 }
 
-/// Exact postcard size of a `QuantEntity` (varints; zigzag for offsets).
+/// Exact postcard size of a `QuantEntity` (varints; zigzag for offsets;
+/// heading u8).
 fn quant_entity_size(e: &QuantEntity) -> usize {
     let zigzag = |v: i32| u64::from((v.cast_unsigned() << 1) ^ (v >> 31).cast_unsigned());
     varint_len(u64::from(e.entity_index))
@@ -1136,6 +1153,7 @@ fn quant_entity_size(e: &QuantEntity) -> usize {
             .iter()
             .map(|v| varint_len(zigzag(*v)))
             .sum::<usize>()
+        + 1 // heading: one raw byte (u8)
 }
 
 /// Applies a client-reported state if the movement since the last accepted
@@ -1173,6 +1191,7 @@ fn accept_state(
         }
     }
     entity.position = state.position;
+    entity.heading = state.heading;
     session.last_state_tick = Some(ctx.tick);
     true
 }
@@ -1197,6 +1216,7 @@ fn apply(
                 return None;
             }
             let entity = Entity {
+                heading: 0.0,
                 owner: Some(session.id),
                 position: [0.0; 3],
             };
@@ -1277,6 +1297,7 @@ mod tests {
                     entity_index: idx,
                     entity_generation: idx / 3,
                     offset: [v, v / -2, v / 7],
+                    heading: (idx % 256) as u8,
                 };
                 let encoded = postcard::to_allocvec(&e).unwrap();
                 assert_eq!(quant_entity_size(&e), encoded.len(), "{e:?}");
@@ -1291,6 +1312,7 @@ mod tests {
             .map(|s| SentEntity {
                 key: SentEntity::key_of(s.entity_index, s.entity_generation),
                 q: quantize_point(s.position).unwrap(),
+                heading: 0,
                 sent_tick: 0,
             })
             .collect();
@@ -1501,6 +1523,7 @@ mod tests {
         SentEntity {
             key: SentEntity::key_of(i, 1),
             q: quantize_point([x, 0.0, 0.0]).unwrap(),
+            heading: 0,
             sent_tick,
         }
     }
@@ -1728,6 +1751,40 @@ mod tests {
         assert!(refreshed > 500, "{refreshed}");
         // ~10 a tick shared by LAG + 1 sends: a round of 200 in ~100 ticks.
         assert!(worst <= 30 + 120, "worst age {worst}");
+    }
+
+    /// Protocol v9: turning on the spot is a change (offset 0, new facing);
+    /// the same facing and position is not.
+    #[test]
+    fn turning_in_place_is_a_change() {
+        let mut turned = at(1, 5.0, 3);
+        turned.heading = 64;
+        let base = SentView {
+            tick: 9,
+            others: vec![at(1, 5.0, 3), at(2, 6.0, 3)],
+        };
+        let current = vec![turned, at(2, 6.0, 10)];
+        let mut scratch = PlanScratch::default();
+        let mut view = Vec::new();
+        plan_changes(
+            &current,
+            Some(&base),
+            Some(&base),
+            [0; 3],
+            &unlimited(10),
+            &mut scratch,
+            &mut view,
+        );
+        let changes: Vec<_> = scratch
+            .changes
+            .iter()
+            .map(|c| match c {
+                Change::Moved(e) => (e.entity_index, e.offset, e.heading),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(changes, vec![(1, [0, 0, 0], 64)]);
+        assert_eq!(view.first().map(|e| e.heading), Some(64));
     }
 
     /// The grid must give the same view as the full scan: same entities,

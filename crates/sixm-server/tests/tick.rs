@@ -1470,6 +1470,43 @@ mod player_state {
         ));
     }
 
+    /// Protocol v9: the facing a game client reports reaches the others.
+    #[test]
+    fn reported_facing_reaches_other_players() {
+        use sixm_proto::{Direction, Snapshot, decode_frame, quantize_heading};
+        let now = Instant::now();
+        let mut s = client_server();
+        let (a, ea) = active(&mut s, now);
+        let (_b, _) = active(&mut s, now);
+        let msg = PlayerState {
+            seq: 0,
+            position: [3.0, 4.0, 0.0],
+            velocity: [0.0; 3],
+            heading: 1.5,
+            flags: 0,
+        };
+        let mut buf = [0u8; 64];
+        let n = encode_frame(&msg, &mut buf).unwrap();
+        send(&mut s, a, &buf[..n], now);
+        s.tick();
+        let mut seen = None;
+        for o in s.take_outgoing() {
+            if o.session == a || o.channel != Channel::Datagram {
+                continue;
+            }
+            let snap = decode_frame(&o.frame, Channel::Datagram, Direction::ServerToClient)
+                .unwrap()
+                .decode::<Snapshot>()
+                .unwrap();
+            for e in snap.entities.as_slice().iter().chain(snap.moved.as_slice()) {
+                if (e.entity_index, e.entity_generation) == (ea.index, ea.generation) {
+                    seen = Some(e.heading);
+                }
+            }
+        }
+        assert_eq!(seen, Some(quantize_heading(1.5)));
+    }
+
     #[test]
     fn state_before_joining_is_rejected() {
         let now = Instant::now();

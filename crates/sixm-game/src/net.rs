@@ -6,7 +6,6 @@
 //! movement mode) and publishes the other players' interpolated positions;
 //! snapshots are acked as usual (deltas, protocol v7).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -168,7 +167,6 @@ async fn session(mut conn: sixm_client::Connection, shared: &SharedState) -> Str
         Interpolator::DEFAULT_DELAY_TICKS,
         SnapshotBuffer::DELTA_CAPACITY.max(64),
     );
-    let mut headings: HashMap<(u32, u32), ([f32; 3], f32)> = HashMap::new();
     let mut last_acked = None;
     let mut rejected = 0u64;
     let mut seq = 0u32;
@@ -184,7 +182,7 @@ async fn session(mut conn: sixm_client::Connection, shared: &SharedState) -> Str
                 seq = seq.wrapping_add(1);
                 lock(shared).sent += 1;
             }
-            let remote = publish(&interp, start.elapsed(), own, &mut headings);
+            let remote = publish(&interp, start.elapsed(), own);
             lock(shared).remote = remote;
             continue;
         }
@@ -213,29 +211,17 @@ async fn session(mut conn: sixm_client::Connection, shared: &SharedState) -> Str
     }
 }
 
-/// Interpolated other players, with a heading from their movement.
-fn publish(
-    interp: &Interpolator,
-    now: Duration,
-    own: (u32, u32),
-    headings: &mut HashMap<(u32, u32), ([f32; 3], f32)>,
-) -> Vec<RemotePlayer> {
-    let positions = interp.sample(now);
-    headings.retain(|key, _| positions.contains_key(key));
-    positions
+/// Interpolated other players with the facing the server reports
+/// (protocol v9).
+fn publish(interp: &Interpolator, now: Duration, own: (u32, u32)) -> Vec<RemotePlayer> {
+    interp
+        .sample_poses(now)
         .into_iter()
         .filter(|(key, _)| *key != own)
-        .map(|(key, position)| {
-            let entry = headings.entry(key).or_insert((position, 0.0));
-            let (dx, dy) = (position[0] - entry.0[0], position[1] - entry.0[1]);
-            if dx * dx + dy * dy > 0.05 * 0.05 {
-                *entry = (position, heading_of(dx, dy));
-            }
-            RemotePlayer {
-                key,
-                position,
-                heading: entry.1,
-            }
+        .map(|(key, (position, heading))| RemotePlayer {
+            key,
+            position,
+            heading,
         })
         .collect()
 }

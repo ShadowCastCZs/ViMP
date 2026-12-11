@@ -284,10 +284,17 @@ impl InputBatch {
 pub struct SentEntity {
     pub key: u64,
     pub q: [i32; 3],
+    /// Facing, 1/256 turn (protocol v9).
+    pub heading: u8,
     pub sent_tick: u64,
 }
 
 impl SentEntity {
+    /// Same position and facing (what the client shows).
+    pub fn same_state(&self, other: &Self) -> bool {
+        self.q == other.q && self.heading == other.heading
+    }
+
     pub fn key_of(index: u32, generation: u32) -> u64 {
         (u64::from(index) << 32) | u64::from(generation)
     }
@@ -646,6 +653,7 @@ mod tests {
             others: vec![SentEntity {
                 key: SentEntity::key_of(1, 2),
                 q: [0; 3],
+                heading: 0,
                 sent_tick: tick,
             }],
         }
@@ -704,6 +712,7 @@ mod tests {
                 .map(|k| SentEntity {
                     key: k,
                     q: [0; 3],
+                    heading: 0,
                     sent_tick: tick,
                 })
                 .collect(),

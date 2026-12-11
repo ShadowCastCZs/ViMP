@@ -22,6 +22,7 @@ fn quant(i: u32, offset: [i32; 3]) -> QuantEntity {
         entity_index: i,
         entity_generation: i,
         offset,
+        heading: 0,
     }
 }
 
@@ -103,6 +104,7 @@ fn a_full_part_fits_one_datagram() {
             entity_generation: u32::MAX,
             // 5-byte zigzag varints that still land exactly on -MAX_COORD.
             offset: [-2 * MAX_QUANT; 3],
+            heading: 0,
         })
         .collect();
     let mut msg = snapshot(worst);
@@ -124,6 +126,7 @@ fn oversized_part_is_refused_by_the_encoder() {
             entity_index: u32::MAX,
             entity_generation: u32::MAX,
             offset: [-1_000_000; 3],
+            heading: 0,
         };
         Snapshot::MAX_ENTITIES
     ];
@@ -160,8 +163,8 @@ fn rejects_bad_own_entity() {
             None::<u32>,
             [0i32; 3],
             Some((1u32, 1u32, [0.0f32, bad, 0.0])),
-            Vec::<(u32, u32, [i32; 3])>::new(),
-            Vec::<(u32, u32, [i32; 3])>::new(),
+            Vec::<(u32, u32, [i32; 3], u8)>::new(),
+            Vec::<(u32, u32, [i32; 3], u8)>::new(),
             Vec::<(u32, u32)>::new(),
         ));
         assert_eq!(
@@ -178,7 +181,7 @@ fn rejects_bad_own_entity() {
 
 #[test]
 fn rejects_out_of_range_origin_and_offsets() {
-    let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+    let none: Vec<(u32, u32, [i32; 3], u8)> = Vec::new();
     for origin in [[MAX_QUANT + 1, 0, 0], [0, i32::MIN, 0], [0, 0, i32::MAX]] {
         let bytes = raw(&(
             1u64,
@@ -212,7 +215,7 @@ fn rejects_out_of_range_origin_and_offsets() {
             None::<u32>,
             origin,
             None::<()>,
-            vec![(1u32, 1u32, offset)],
+            vec![(1u32, 1u32, offset, 0u8)],
             &none,
             &NO_REFS,
         ));
@@ -244,8 +247,8 @@ fn rejects_bad_parts() {
 #[test]
 fn rejects_too_many_entities() {
     // Tiny entities fit the byte limit, so the element bound must catch it.
-    let many = vec![(1u32, 1u32, [0i32; 3]); Snapshot::MAX_ENTITIES + 1];
-    let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+    let many = vec![(1u32, 1u32, [0i32; 3], 0u8); Snapshot::MAX_ENTITIES + 1];
+    let none: Vec<(u32, u32, [i32; 3], u8)> = Vec::new();
     let bytes = raw(&(
         1u64,
         0u8,
@@ -327,7 +330,7 @@ fn rejects_bad_base_tick() {
             "{tick} vs {base}"
         );
         // The same bytes from a hostile server fail on decode too.
-        let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+        let none: Vec<(u32, u32, [i32; 3], u8)> = Vec::new();
         let bytes = raw(&(
             tick,
             0u8,
@@ -354,7 +357,7 @@ fn rejects_out_of_range_moves() {
         [0, i32::MIN, 0],
         [0, 0, i32::MAX],
     ] {
-        let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
+        let none: Vec<(u32, u32, [i32; 3], u8)> = Vec::new();
         let bytes = raw(&(
             10u64,
             0u8,
@@ -364,7 +367,7 @@ fn rejects_out_of_range_moves() {
             [0i32; 3],
             None::<()>,
             &none,
-            vec![(1u32, 1u32, offset)],
+            vec![(1u32, 1u32, offset, 0u8)],
             &NO_REFS,
         ));
         assert_eq!(
@@ -377,8 +380,8 @@ fn rejects_out_of_range_moves() {
 
 #[test]
 fn rejects_too_many_delta_entries() {
-    let none: Vec<(u32, u32, [i32; 3])> = Vec::new();
-    let many_moved = vec![(1u32, 1u32, [0i32; 3]); Snapshot::MAX_ENTITIES + 1];
+    let none: Vec<(u32, u32, [i32; 3], u8)> = Vec::new();
+    let many_moved = vec![(1u32, 1u32, [0i32; 3], 0u8); Snapshot::MAX_ENTITIES + 1];
     let many_removed = vec![(1u32, 1u32); Snapshot::MAX_ENTITIES + 1];
     let moved = raw(&(
         10u64,
@@ -438,4 +441,27 @@ fn rejects_too_many_delta_entries() {
     assert!(decode_raw(&trailing).is_ok());
     trailing.push(0);
     assert!(decode_raw(&trailing).is_err());
+}
+
+/// Protocol v9: facing as 1/256 turn.
+#[test]
+fn heading_quantization_wraps_and_rounds() {
+    use sixm_proto::{dequantize_heading, quantize_heading};
+    use std::f32::consts::{PI, TAU};
+    assert_eq!(quantize_heading(0.0), 0);
+    assert_eq!(quantize_heading(PI), 128);
+    assert_eq!(quantize_heading(TAU), 0, "a full turn is 0");
+    assert_eq!(quantize_heading(-PI / 2.0), 192, "negative wraps");
+    assert_eq!(quantize_heading(5.0 * TAU + 0.01), 0);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(quantize_heading(bad), 0);
+    }
+    let step = TAU / 256.0;
+    for i in 0..1000 {
+        let h = i as f32 * 0.0063;
+        let back = dequantize_heading(quantize_heading(h));
+        let d = (back - h).rem_euclid(TAU);
+        assert!(d.min(TAU - d) <= step / 2.0 + 1e-5, "{h} -> {back}");
+        assert!((0.0..TAU).contains(&back));
+    }
 }

@@ -249,11 +249,31 @@ pub struct QuantEntity {
     pub entity_generation: u32,
     /// Offset from `Snapshot::origin` in 1/[`QUANT_PER_M`] m.
     pub offset: [i32; 3],
+    /// Facing, 1/256 of a turn (see [`quantize_heading`]; protocol v9).
+    /// Every value is valid.
+    pub heading: u8,
 }
 
 impl QuantEntity {
-    /// u32 (5) + u32 (5) + 3 × i32 zigzag varint (5).
-    pub const MAX_ENCODED: usize = 5 + 5 + 3 * 5;
+    /// u32 (5) + u32 (5) + 3 × i32 zigzag varint (5) + u8 (1).
+    pub const MAX_ENCODED: usize = 5 + 5 + 3 * 5 + 1;
+}
+
+/// Heading (radians, any finite value) as 1/256 of a turn, 0 = the game's
+/// zero heading. Non-finite headings become 0.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // rem_euclid keeps 0..256
+pub fn quantize_heading(radians: f32) -> u8 {
+    if !radians.is_finite() {
+        return 0;
+    }
+    let turns = f64::from(radians) / std::f64::consts::TAU;
+    let steps = (turns * 256.0).round().rem_euclid(256.0);
+    steps as u8
+}
+
+/// Inverse of [`quantize_heading`], in `0..TAU`.
+pub fn dequantize_heading(q: u8) -> f32 {
+    f32::from(q) * (std::f32::consts::TAU / 256.0)
 }
 
 /// Reference to an entity that left the receiver's view (delta snapshots).

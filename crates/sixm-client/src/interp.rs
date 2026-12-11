@@ -11,10 +11,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use sixm_proto::{Snapshot, SnapshotAck, apply_offset, dequantize};
+use sixm_proto::{Snapshot, SnapshotAck, apply_offset, dequantize, dequantize_heading};
 
 /// Entity handle as replicated: (index, generation).
 pub type EntityKey = (u32, u32);
+
+/// Absolute quantized position and facing (1/256 turn) of another entity.
+type Pose = ([i32; 3], u8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertOutcome {
@@ -31,9 +34,9 @@ pub enum InsertOutcome {
 #[derive(Debug, Clone, Default)]
 struct PendingDelta {
     /// New entities, absolute (origin already applied).
-    added: Vec<(EntityKey, [i32; 3])>,
+    added: Vec<(EntityKey, Pose)>,
     /// Offsets from the base position.
-    moved: Vec<(EntityKey, [i32; 3])>,
+    moved: Vec<(EntityKey, Pose)>,
     removed: Vec<EntityKey>,
 }
 
@@ -60,7 +63,7 @@ struct Entry {
     /// The receiver's own entity (exact).
     own: Option<(EntityKey, [f32; 3])>,
     /// Other entities, absolute quantized positions.
-    others: BTreeMap<EntityKey, [i32; 3]>,
+    others: BTreeMap<EntityKey, Pose>,
     pending: PendingDelta,
 }
 
@@ -153,10 +156,12 @@ impl SnapshotBuffer {
         if let Some(own) = snap.own {
             entry.own = Some(((own.entity_index, own.entity_generation), own.position));
         }
-        let added =
-            snap.entities.as_slice().iter().filter_map(|e| {
-                Some(((e.entity_index, e.entity_generation), snap.quantized_of(e)?))
-            });
+        let added = snap.entities.as_slice().iter().filter_map(|e| {
+            Some((
+                (e.entity_index, e.entity_generation),
+                (snap.quantized_of(e)?, e.heading),
+            ))
+        });
         if entry.base_tick.is_none() {
             entry.others.extend(added);
         } else if entry.resolution == Resolution::Open {
@@ -166,7 +171,7 @@ impl SnapshotBuffer {
                 snap.moved
                     .as_slice()
                     .iter()
-                    .map(|e| ((e.entity_index, e.entity_generation), e.offset)),
+                    .map(|e| ((e.entity_index, e.entity_generation), (e.offset, e.heading))),
             );
             p.removed.extend(
                 snap.removed
@@ -206,9 +211,10 @@ impl SnapshotBuffer {
             for key in pending.removed {
                 others.remove(&key)?;
             }
-            for (key, offset) in pending.moved {
-                let q = others.get_mut(&key)?;
+            for (key, (offset, heading)) in pending.moved {
+                let (q, h) = others.get_mut(&key)?;
                 *q = apply_offset(*q, offset)?;
+                *h = heading;
             }
             for (key, q) in pending.added {
                 if others.insert(key, q).is_some() {
@@ -260,12 +266,21 @@ impl SnapshotBuffer {
     /// Positions at fractional server tick `t`, from the ticks that can be
     /// shown (full snapshots, even partial, and applied deltas).
     pub fn sample(&self, t: f64) -> BTreeMap<EntityKey, [f32; 3]> {
+        self.sample_poses(t)
+            .into_iter()
+            .map(|(key, (position, _))| (key, position))
+            .collect()
+    }
+
+    /// Positions and facings (radians, `0..TAU`; the own entity has 0) at
+    /// fractional server tick `t`; facings turn the short way.
+    pub fn sample_poses(&self, t: f64) -> BTreeMap<EntityKey, ([f32; 3], f32)> {
         let mut shown = self.entries.iter().filter(|e| e.showable());
         let Some(first) = shown.next() else {
             return BTreeMap::new();
         };
         if t <= tick_f64(first.tick) {
-            return first.positions();
+            return first.poses();
         }
         // Last shown tick at or before `t`, and the next one after it.
         let mut a = first;
@@ -279,7 +294,7 @@ impl SnapshotBuffer {
             }
         }
         let Some(b) = b else {
-            return a.positions();
+            return a.poses();
         };
         let span = tick_f64(b.tick) - tick_f64(a.tick);
         let alpha = if span > 0.0 {
@@ -287,16 +302,16 @@ impl SnapshotBuffer {
         } else {
             1.0
         };
-        let (pa, pb) = (a.positions(), b.positions());
+        let (pa, pb) = (a.poses(), b.poses());
         pa.into_iter()
-            .map(|(key, pa)| {
-                let pos = match pb.get(&key) {
-                    Some(pb) => lerp(pa, *pb, alpha),
+            .map(|(key, (pa, ha))| {
+                let pose = match pb.get(&key) {
+                    Some((pb, hb)) => (lerp(pa, *pb, alpha), lerp_angle(ha, *hb, alpha)),
                     // Missing in the later snapshot (lost part or despawn):
                     // hold, do not guess.
-                    None => pa,
+                    None => (pa, ha),
                 };
-                (key, pos)
+                (key, pose)
             })
             .collect()
     }
@@ -324,11 +339,11 @@ impl Entry {
         self.base_tick.is_none() || self.resolution == Resolution::Resolved
     }
 
-    fn positions(&self) -> BTreeMap<EntityKey, [f32; 3]> {
+    fn poses(&self) -> BTreeMap<EntityKey, ([f32; 3], f32)> {
         self.others
             .iter()
-            .map(|(key, q)| (*key, q.map(dequantize)))
-            .chain(self.own)
+            .map(|(key, (q, h))| (*key, (q.map(dequantize), dequantize_heading(*h))))
+            .chain(self.own.map(|(key, position)| (key, (position, 0.0))))
             .collect()
     }
 }
@@ -336,6 +351,14 @@ impl Entry {
 #[allow(clippy::cast_precision_loss)] // ticks stay far below 2^52
 fn tick_f64(tick: u64) -> f64 {
     tick as f64
+}
+
+/// Angle from `a` towards `b` (radians) the short way round, in `0..TAU`.
+#[allow(clippy::cast_possible_truncation)] // headings are f32
+fn lerp_angle(a: f32, b: f32, alpha: f64) -> f32 {
+    use std::f64::consts::{PI, TAU};
+    let d = (f64::from(b) - f64::from(a) + PI).rem_euclid(TAU) - PI;
+    (f64::from(a) + d * alpha).rem_euclid(TAU) as f32
 }
 
 #[allow(clippy::cast_possible_truncation)] // positions are f32 on the wire
@@ -412,6 +435,14 @@ impl Interpolator {
             None => BTreeMap::new(),
         }
     }
+
+    /// Interpolated positions and facings at local time `now`.
+    pub fn sample_poses(&self, now: Duration) -> BTreeMap<EntityKey, ([f32; 3], f32)> {
+        match self.render_tick(now) {
+            Some(t) => self.buffer.sample_poses(t),
+            None => BTreeMap::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +457,7 @@ mod tests {
                 entity_index: i,
                 entity_generation: 0,
                 offset: [quantize(x).unwrap(), 0, 0],
+                heading: 0,
             })
             .collect();
         Snapshot {
@@ -672,6 +704,7 @@ mod tests {
             entity_index: i,
             entity_generation: 0,
             offset: [x, 0, 0],
+            heading: 0,
         };
         Snapshot {
             base_tick: Some(base),
@@ -825,5 +858,29 @@ mod tests {
         // The first delta reaches the limit exactly; the second exceeds it.
         assert_eq!(failed_at, Some(3));
         assert_eq!(b.sample(2.0).len(), SnapshotBuffer::MAX_STATE_ENTITIES);
+    }
+
+    /// Protocol v9: facings interpolate the short way round.
+    #[test]
+    fn facings_turn_the_short_way() {
+        let facing = |tick: u64, heading: u8| Snapshot {
+            entities: BoundedVec::try_from(vec![QuantEntity {
+                entity_index: 1,
+                entity_generation: 0,
+                offset: [0; 3],
+                heading,
+            }])
+            .unwrap(),
+            ..snap(tick, 0, 1, &[])
+        };
+        let mut b = SnapshotBuffer::new(8);
+        b.insert(&facing(10, 250));
+        b.insert(&facing(12, 6));
+        let (_, h) = b.sample_poses(11.0)[&(1, 0)];
+        let tau = std::f32::consts::TAU;
+        assert!(h.min(tau - h) < 0.01, "250 -> 6 goes through 0, got {h}");
+        let (_, h) = b.sample_poses(12.0)[&(1, 0)];
+        assert!((h - 6.0 * tau / 256.0).abs() < 1e-5);
+        assert_eq!(b.sample(11.0)[&(1, 0)], [0.0; 3], "positions unchanged");
     }
 }

@@ -39,6 +39,7 @@ impl Bytes<'_> {
             entity_index: u32::from(self.byte()? % 8),
             entity_generation: u32::from(self.byte()? % 2),
             offset: [self.offset()?, self.offset()?, 0],
+            heading: self.byte()?,
         })
     }
 

@@ -27,7 +27,8 @@ pub use frame::{Channel, Direction, Frame, Message, decode_frame, encode_frame};
 pub use messages::{
     Disconnect, DisconnectCode, EntityRef, EntityState, Hello, InputCmd, MAX_COORD, MAX_QUANT,
     MessageType, PlayerInput, PlayerState, QUANT_PER_M, QuantEntity, Snapshot, SnapshotAck,
-    Welcome, apply_offset, dequantize, peek_hello_version, quantize,
+    Welcome, apply_offset, dequantize, dequantize_heading, peek_hello_version, quantize,
+    quantize_heading,
 };
 
 /// Wire protocol version, exchanged in [`Hello`]. Bump on any change of the
@@ -38,4 +39,5 @@ pub use messages::{
 /// v6: `Snapshot.origin`, `Snapshot.own`, quantized `QuantEntity`.
 /// v7: delta snapshots (`base_tick`, `moved`, `removed`, `EntityRef`).
 /// v8: `PlayerState` (datagram, client-reported character state).
-pub const PROTOCOL_VERSION: u16 = 8;
+/// v9: `QuantEntity.heading` (facing of other entities, 1/256 turn).
+pub const PROTOCOL_VERSION: u16 = 9;

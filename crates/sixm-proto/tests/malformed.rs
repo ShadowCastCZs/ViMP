@@ -69,6 +69,7 @@ fn samples() -> Vec<(Vec<u8>, Channel, Direction)> {
                 entity_index: u32::MAX,
                 entity_generation: u32::MAX,
                 offset: [-2 * MAX_QUANT, 2 * MAX_QUANT, -12_345],
+                heading: u8::MAX,
             };
             (Snapshot::MAX_PAYLOAD - Snapshot::MAX_HEADER)
                 / QuantEntity::MAX_ENCODED

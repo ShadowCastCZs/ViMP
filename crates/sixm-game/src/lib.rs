@@ -17,6 +17,7 @@ pub mod pe;
 pub mod probe;
 pub mod puppets;
 pub mod scan;
+pub mod spawn;
 
 #[cfg(windows)]
 mod ffi;

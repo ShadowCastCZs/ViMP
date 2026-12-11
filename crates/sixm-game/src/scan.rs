@@ -118,3 +118,14 @@ fn mov_imm64(cold: &[u8]) -> Option<u64> {
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
+
+/// Whether `rva` starts a function of the exception table `pdata` (an
+/// engine address from notes must be a real function entry before a call).
+pub fn is_function_start(pdata: &[u8], rva: u32) -> bool {
+    pdata.chunks_exact(12).any(|e| {
+        e.get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            == Some(rva)
+    })
+}

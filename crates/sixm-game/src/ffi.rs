@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     EnumProcessModules, GetModuleBaseNameW, GetModuleInformation, MODULEINFO,
 };
@@ -28,7 +31,8 @@ use crate::net::{self, LocalState, SharedState};
 use crate::pe::{self, HEADER_BYTES, Headers};
 use crate::probe::{self, Cells, Game, Probe, WriteTest};
 use crate::puppets::{Motion, Puppets};
-use crate::scan::scan_natives;
+use crate::scan::{is_function_start, scan_natives};
+use crate::spawn::{self, Engine, Memory, SpawnProbe};
 
 /// Context the game passes to every native handler: argument cells, result
 /// cells and their counts (8-byte cells).
@@ -67,6 +71,10 @@ static LAST_FRAME: AtomicI32 = AtomicI32::new(i32::MIN);
 static IN_TICK: AtomicBool = AtomicBool::new(false);
 
 struct TickState {
+    /// Own-character research probe (`sixm-spawn.cfg`), if enabled.
+    spawn: Option<SpawnProbe>,
+    /// Game image: base address and size.
+    image: (usize, usize),
     started: Instant,
     /// Ticks per OS thread (which script threads deliver the tick).
     threads: HashMap<u32, u32>,
@@ -205,7 +213,10 @@ fn setup() {
         Some((net, motion)) => (Some(net), motion),
         None => (None, Motion::default()),
     };
+    let spawn = spawn_probe(headers.time_date_stamp, pdata);
     *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(TickState {
+        spawn,
+        image: (base, size),
         started: Instant::now(),
         threads: HashMap::new(),
         by_source: [0; SOURCES],
@@ -407,6 +418,122 @@ fn start_network() -> Option<(SharedState, Motion)> {
     ))
 }
 
+/// Own-character probe if `sixm-spawn.cfg` names a stage and the build
+/// and engine addresses check out.
+fn spawn_probe(build: u32, pdata: &[u8]) -> Option<SpawnProbe> {
+    let path = our_path()?.parent()?.join("sixm-spawn.cfg");
+    let text = std::fs::read_to_string(path).ok()?;
+    let stage = match spawn::parse_stage(&text) {
+        Ok(stage) => stage,
+        Err(err) => {
+            log(&format!("sixm-spawn.cfg: {err}"));
+            return None;
+        }
+    };
+    if build != spawn::SPAWN_BUILD {
+        log(&format!("spawn probe: build {build} unknown; off"));
+        return None;
+    }
+    let pin = is_function_start(pdata, spawn::PIN_RVA);
+    let unpin = is_function_start(pdata, spawn::UNPIN_RVA);
+    log(&format!(
+        "spawn probe {stage:?}: pin helper is a function {pin}, release helper {unpin}"
+    ));
+    (pin && unpin).then(|| SpawnProbe::new(stage))
+}
+
+/// Guarded access to the game's memory and engine helpers.
+struct GameEngine {
+    base: u64,
+    size: u64,
+}
+
+impl Memory for GameEngine {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+        let Some(end) = addr.checked_add(buf.len() as u64) else {
+            return false;
+        };
+        if addr < 0x10000 {
+            return false;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION {
+            BaseAddress: std::ptr::null_mut(),
+            AllocationBase: std::ptr::null_mut(),
+            AllocationProtect: 0,
+            PartitionId: 0,
+            RegionSize: 0,
+            State: 0,
+            Protect: 0,
+            Type: 0,
+        };
+        // SAFETY: VirtualQuery only fills `info`; any address is allowed.
+        let n = unsafe {
+            VirtualQuery(
+                addr as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let region_end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+        let readable = n != 0
+            && info.State == MEM_COMMIT
+            && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+            && info.Protect & 0xEE != 0
+            && end <= region_end;
+        if !readable {
+            return false;
+        }
+        // SAFETY: the whole range lies in one committed, readable region.
+        unsafe {
+            std::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), buf.len());
+        }
+        true
+    }
+}
+
+impl Engine for GameEngine {
+    fn program(&mut self, function: u64, ctx: u64) -> Option<u64> {
+        // SAFETY: `function` is the script context's vtable entry, both
+        // checked to lie in the game image; it takes the context and
+        // returns the program pointer (ViceHook notes). Script thread only.
+        let f =
+            unsafe { std::mem::transmute::<usize, extern "C" fn(u64) -> u64>(function as usize) };
+        let program = f(ctx);
+        (program != 0).then_some(program)
+    }
+
+    fn pin(&mut self, holder: &mut [u64; 4], object: u64) -> bool {
+        let addr = self.base + u64::from(spawn::PIN_RVA);
+        // SAFETY: a `.pdata` function entry of the known build (checked at
+        // start); `fn(holder, object)`; `object` is a readable task.
+        let f =
+            unsafe { std::mem::transmute::<usize, extern "C" fn(*mut u64, u64)>(addr as usize) };
+        f(holder.as_mut_ptr(), object);
+        true
+    }
+
+    fn unpin(&mut self, holder: &mut [u64; 4]) {
+        let addr = self.base + u64::from(spawn::UNPIN_RVA);
+        // SAFETY: as `pin`; called only after the task finished (status 5).
+        let f =
+            unsafe { std::mem::transmute::<usize, extern "C" fn(*mut u64, u64)>(addr as usize) };
+        f(holder.as_mut_ptr(), 0);
+    }
+
+    fn tls(&self) -> u64 {
+        let tls: u64;
+        // SAFETY: reads the TEB's ThreadLocalStoragePointer (gs:[0x58]).
+        unsafe {
+            std::arch::asm!("mov {}, gs:[0x58]", out(reg) tls, options(nostack, readonly, preserves_flags));
+        }
+        tls
+    }
+
+    fn image(&self) -> std::ops::Range<u64> {
+        self.base..self.base.saturating_add(self.size)
+    }
+}
+
 struct GameThread;
 
 impl Game for GameThread {
@@ -506,6 +633,25 @@ fn on_hook(source: usize) {
     let Some(sample) = sample else {
         return;
     };
+    if let Some(probe) = state.spawn.as_mut() {
+        let mut engine = GameEngine {
+            base: state.image.0 as u64,
+            size: state.image.1 as u64,
+        };
+        let position = probe::vector_xy_z(sample.coords_raw);
+        for line in probe.step(
+            &mut engine,
+            &mut GameThread,
+            sample.timer_ms,
+            position,
+            sample.heading,
+        ) {
+            log(&line);
+        }
+        if probe.done() {
+            state.spawn = None;
+        }
+    }
     match state.net.clone() {
         Some(net) => sync_tick(state, &net, sample),
         None => {

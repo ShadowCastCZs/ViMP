@@ -91,7 +91,16 @@ pub struct Probe {
     first: Option<Sample>,
     last: Option<Sample>,
     failed: u32,
+    /// Frames with a tick and frames skipped between ticks (this window).
+    covered: u32,
+    missed: u32,
+    /// Frame of the last tick, kept across windows.
+    prev_frame: Option<i32>,
 }
+
+/// A frame gap larger than this is a reload or a counter reset, not
+/// skipped frames.
+const MAX_FRAME_GAP: i32 = 1000;
 
 impl Probe {
     /// Records one tick at `now` that took `work`; returns a report line
@@ -110,6 +119,16 @@ impl Probe {
             Some(s) => {
                 self.first.get_or_insert(s);
                 self.last = Some(s);
+                let gap = self.prev_frame.map(|p| s.frame.wrapping_sub(p));
+                match gap {
+                    Some(0) => {}
+                    Some(g) if g > 0 && g <= MAX_FRAME_GAP => {
+                        self.covered += 1;
+                        self.missed += u32::try_from(g - 1).unwrap_or(0);
+                    }
+                    _ => self.covered += 1,
+                }
+                self.prev_frame = Some(s.frame);
             }
             None => self.failed += 1,
         }
@@ -120,6 +139,7 @@ impl Probe {
         let line = self.report(elapsed);
         *self = Self {
             window_start: Some(now),
+            prev_frame: self.prev_frame,
             ..Self::default()
         };
         Some(line)
@@ -134,6 +154,15 @@ impl Probe {
             self.max_work.as_micros(),
             self.failed
         );
+        let seen = self.covered + self.missed;
+        if seen > 0 {
+            let _ = write!(
+                line,
+                ", frame coverage {:.1} % (missed {})",
+                f64::from(self.covered) * 100.0 / f64::from(seen),
+                self.missed
+            );
+        }
         if let (Some(a), Some(b)) = (self.first, self.last) {
             let frames = b.frame.wrapping_sub(a.frame);
             let timer = b.timer_ms.wrapping_sub(a.timer_ms);

@@ -4,7 +4,7 @@
 
 ## Jak se adaptér dostane do hry
 - LarpCity sám načítá `.dll`/`.asi` ze složky `Larp\mods` (bez proxy DLL). Rozhraní pro mody nemá (žádné callbacky, natives ani vstup) – vše si adaptér zajišťuje sám.
-- `sixm-game` (náš crate, `cdylib`): najde obraz hry (`larp-image-*.dll`, ≥ 64 MB), v `.text` podle `.pdata` najde obslužné funkce natives podle tvaru (kontrola `argc` → `js` → `mov r64, imm64` s 64bit ID), háčkem (`retour`) na `PLAYER_PED_ID` dostane tick ve skriptovém vlákně hry. Nezávislé na ViceHook; technika popsána ViceHookem (MIT), ID natives z jeho tabulky (CC BY 4.0, viz `crates/sixm-game/NOTICE.md`).
+- `sixm-game` (náš crate, `cdylib`): najde obraz hry (`larp-image-*.dll`, ≥ 64 MB), v `.text` podle `.pdata` najde obslužné funkce natives podle tvaru (kontrola `argc` → `js` → `mov r64, imm64` s 64bit ID), háčky (`retour`) na šesti často volaných natives (`natives::TICK_SOURCES`) dostane tick ve skriptovém vlákně hry – první volání ve snímku. Nezávislé na ViceHook; technika popsána ViceHookem (MIT), ID natives z jeho tabulky (CC BY 4.0, viz `crates/sixm-game/NOTICE.md`).
 - Kód ani data hry nejsou v repozitáři; jen jména a ID natives, které adaptér volá.
 
 ## Tabulka schopností
@@ -12,7 +12,7 @@
 | Schopnost | Číst | Řídit | Ověřit | Stav | Důkaz |
 |---|---|---|---|---|---|
 | Načtení do hry, nalezení natives | – | – | ✅ | `supported` | sonda v1/v2: 6820 natives, 0 nejednoznačných, bez pádu |
-| Tick ve hře | ✅ | – | ✅ | `experimental` | hra ~25 fps (19–60) na testovacím PC; tick v prvním skriptovém vlákně snímku pokryje 82 % snímků (21,8/s), pevné vlákno jen 50 %; cena ticku ≤ 31 µs |
+| Tick ve hře | ✅ | – | ✅ | `experimental` | hra ~25 fps (19–60) na testovacím PC; jen háček `PLAYER_PED_ID`: pěšky 100 %, v autě 65–90 % snímků; šest háčků (Úloha 5 krok 3, 2026-12-11): 100 % snímků i při jízdě (měřeno přesně: vynechané snímky mezi ticky), volání háčků ~1–3 tis./s, tick průměr 6 µs, max. 110 µs |
 | Pozice a pohyb hráče | ✅ | ✅ | ✅ | `supported` (čtení), `experimental` (zápis) | `GET_ENTITY_COORDS` → vektor 2 buňky (x, y v první, z ve druhé), ověřeno při chůzi a jízdě; `SET_ENTITY_COORDS` nastaví x, y přesně, z o ~1 m výš (posun kořene) → `SET_ENTITY_COORDS_NO_OFFSET` neověřen |
 | Natočení | ✅ | ✅ | ✅ | `supported` | `GET`/`SET_ENTITY_HEADING` v radiánech 0–2π, zápis přečten zpět přesně |
 | Zdraví / poškození | ✅ | ✅ | ✅ | `supported` (hodnota), `unavailable` (zdroj poškození) | `GET`/`SET_ENTITY_HEALTH` ověřeno (120 → 90 → zpět); kdo a čím poškodil: natives existují (`HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY`), neověřeno |
@@ -29,7 +29,7 @@
 
 ## Zjištění důležitá pro architekturu
 1. **Fyzika a kolize jsou jen ve hře.** Server nemá mapu, kolize ani terén, takže nemůže pohyb simulovat sám. → rozhodnuto 2026-12-10: klient posílá stav postavy, server ho ověřuje (`ROADMAP › Rozhodnutí: autorita nad pohybem`).
-2. **Tick klienta je pod 30 Hz** (hra na testovacím PC ~25 fps, adaptér pokryje ~82 % snímků) – klient musí snést nepravidelný tick; server 30 Hz zůstává.
+2. **Tick klienta je pod 30 Hz** (hra na testovacím PC ~25 fps, adaptér tikne v každém snímku) – klient musí snést nepravidelný tick; server 30 Hz zůstává.
 3. **Vznik postav vyžaduje interní funkce enginu** (adresy závislé na buildu) – každý build hry = nová kalibrace.
 4. **Synchronizace funguje i bez spawnu.** Převzetí existujících postav stačí na prototyp; pro hru potřebujeme vlastní vznik postav (model, vzhled) a animaci pohybu (`TASK_*` místo teleportu) – další úloha.
 

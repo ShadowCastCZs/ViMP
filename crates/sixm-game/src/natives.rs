@@ -110,3 +110,16 @@ pub const PROBE: [(&str, u64); 11] = [
     ("SET_ENTITY_HEADING", SET_ENTITY_HEADING),
     ("SET_ENTITY_HEALTH", SET_ENTITY_HEALTH),
 ];
+
+/// Natives hooked for the adapter tick: the first one the game calls in a
+/// frame runs the tick. `PLAYER_PED_ID` alone missed 10-35 % of the frames
+/// while driving (checked in game, 2026-12-11); the others are what the
+/// game's scripts ask about every frame too.
+pub const TICK_SOURCES: [(&str, u64); 6] = [
+    ("PLAYER_PED_ID", PLAYER_PED_ID),
+    ("GET_GAME_TIMER", GET_GAME_TIMER),
+    ("GET_FRAME_COUNT", GET_FRAME_COUNT),
+    ("IS_PED_IN_ANY_VEHICLE", IS_PED_IN_ANY_VEHICLE),
+    ("DOES_ENTITY_EXIST", DOES_ENTITY_EXIST),
+    ("GET_ENTITY_COORDS", GET_ENTITY_COORDS),
+];

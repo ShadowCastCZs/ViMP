@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 
 use crate::config;
-use crate::natives::{self, GET_FRAME_COUNT, GET_ID_OF_THIS_THREAD, PLAYER_PED_ID};
+use crate::natives::{self, GET_FRAME_COUNT, GET_ID_OF_THIS_THREAD, TICK_SOURCES};
 use crate::net::{self, LocalState, SharedState};
 use crate::pe::{self, HEADER_BYTES, Headers};
 use crate::probe::{self, Cells, Game, Probe, WriteTest};
@@ -56,14 +56,22 @@ static OUR_MODULE: AtomicUsize = AtomicUsize::new(0);
 static LOG: Mutex<Option<File>> = Mutex::new(None);
 /// Native id → handler address.
 static HANDLERS: OnceLock<HashMap<u64, usize>> = OnceLock::new();
-/// The original `PLAYER_PED_ID` handler (detour trampoline).
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Number of hooked tick sources ([`TICK_SOURCES`]).
+const SOURCES: usize = TICK_SOURCES.len();
+/// The original handler of each tick source (detour trampoline).
+static ORIGINALS: [AtomicUsize; SOURCES] = [const { AtomicUsize::new(0) }; SOURCES];
+/// Calls of each tick source since the last report (hook overhead).
+static CALLS: [AtomicU32; SOURCES] = [const { AtomicU32::new(0) }; SOURCES];
+/// Frame of the last tick: skips the lock on the other calls of a frame.
+static LAST_FRAME: AtomicI32 = AtomicI32::new(i32::MIN);
 static IN_TICK: AtomicBool = AtomicBool::new(false);
 
 struct TickState {
     started: Instant,
     /// Ticks per OS thread (which script threads deliver the tick).
     threads: HashMap<u32, u32>,
+    /// Ticks per tick source since the last report.
+    by_source: [u32; SOURCES],
     last_frame: Option<i32>,
     probe: Probe,
     write_test: WriteTest,
@@ -178,9 +186,10 @@ fn setup() {
         .iter()
         .map(|(id, rva)| (*id, base + *rva as usize))
         .collect();
-    let Some(target) = handlers.get(&PLAYER_PED_ID).copied() else {
+    if !handlers.contains_key(&GET_FRAME_COUNT) {
+        log("GET_FRAME_COUNT not found: no tick");
         return;
-    };
+    }
     let sync_missing: Vec<&str> = natives::SYNC
         .iter()
         .filter(|(_, id)| !handlers.contains_key(id))
@@ -199,6 +208,7 @@ fn setup() {
     *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(TickState {
         started: Instant::now(),
         threads: HashMap::new(),
+        by_source: [0; SOURCES],
         last_frame: None,
         probe: Probe::default(),
         write_test: WriteTest::default(),
@@ -209,22 +219,49 @@ fn setup() {
         corrections: 0,
         report_due: false,
     });
+    let hooks: [unsafe extern "C" fn(*mut NativeContext); SOURCES] = [
+        hook::<0>, hook::<1>, hook::<2>, hook::<3>, hook::<4>, hook::<5>,
+    ];
+    let mut installed = Vec::new();
+    for ((i, (name, id)), hook_fn) in TICK_SOURCES.iter().enumerate().zip(hooks) {
+        let Some(target) = HANDLERS.get().and_then(|h| h.get(id)).copied() else {
+            log(&format!("tick source {name} not found"));
+            continue;
+        };
+        if install_hook(target, hook_fn, i) {
+            installed.push(*name);
+        }
+    }
+    log(&format!("tick hooks installed on {installed:?}"));
+}
+
+/// Detours the handler at `target` to `hook_fn` (tick source `i`).
+fn install_hook(target: usize, hook_fn: Handler, i: usize) -> bool {
+    let Some(original) = ORIGINALS.get(i) else {
+        return false;
+    };
     // SAFETY: `target` is the start of a function found by the scan (a
-    // `.pdata` entry inside `.text`), `hook` has the same signature. The
+    // `.pdata` entry inside `.text`), `hook_fn` has the same signature. The
     // detour is never dropped (forgotten), so the trampoline stays valid.
-    match unsafe { retour::RawDetour::new(target as *const (), hook as *const ()) } {
+    match unsafe { retour::RawDetour::new(target as *const (), hook_fn as *const ()) } {
         Ok(detour) => {
-            ORIGINAL.store(detour.trampoline() as *const () as usize, Ordering::Release);
+            original.store(detour.trampoline() as *const () as usize, Ordering::Release);
             // SAFETY: as above; enabling patches the handler's first bytes.
             match unsafe { detour.enable() } {
                 Ok(()) => {
-                    log("tick hook on PLAYER_PED_ID installed");
                     std::mem::forget(detour);
+                    true
                 }
-                Err(err) => log(&format!("enabling the hook failed: {err}")),
+                Err(err) => {
+                    log(&format!("enabling tick hook {i} failed: {err}"));
+                    false
+                }
             }
         }
-        Err(err) => log(&format!("creating the hook failed: {err}")),
+        Err(err) => {
+            log(&format!("creating tick hook {i} failed: {err}"));
+            false
+        }
     }
 }
 
@@ -378,11 +415,8 @@ impl Game for GameThread {
     }
 
     fn player_ped(&mut self) -> Option<[u64; 2]> {
-        let original = ORIGINAL.load(Ordering::Acquire);
-        if original == 0 {
-            return None;
-        }
-        let [a, b, ..] = call_handler(original, &[])?;
+        // Hooked: inside the tick the hook goes straight to the original.
+        let [a, b, ..] = call_native(natives::PLAYER_PED_ID, &[])?;
         Some([a, b])
     }
 
@@ -405,16 +439,20 @@ impl Game for GameThread {
     }
 }
 
-/// Replaces the `PLAYER_PED_ID` handler: runs the adapter tick (once per
-/// frame, on the elected script thread), then the original.
-unsafe extern "C" fn hook(ctx: *mut NativeContext) {
+/// Replaces the handler of tick source `N`: runs the adapter tick (once per
+/// frame, on the first script thread that calls any source), then the
+/// original.
+unsafe extern "C" fn hook<const N: usize>(ctx: *mut NativeContext) {
+    if let Some(calls) = CALLS.get(N) {
+        calls.fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: the game passes a valid context pointer to every handler.
     let real_call = !ctx.is_null() && unsafe { (*ctx).argc } >= 0;
     if real_call && !IN_TICK.swap(true, Ordering::Acquire) {
-        let _ = catch_unwind(AssertUnwindSafe(on_hook));
+        let _ = catch_unwind(AssertUnwindSafe(|| on_hook(N)));
         IN_TICK.store(false, Ordering::Release);
     }
-    let original = ORIGINAL.load(Ordering::Acquire);
+    let original = ORIGINALS.get(N).map_or(0, |o| o.load(Ordering::Acquire));
     if original != 0 {
         // SAFETY: the trampoline runs the original handler with the game's
         // own context.
@@ -422,12 +460,15 @@ unsafe extern "C" fn hook(ctx: *mut NativeContext) {
     }
 }
 
-fn on_hook() {
-    // SAFETY: plain Win32 call without arguments.
-    let thread = unsafe { GetCurrentThreadId() };
+fn on_hook(source: usize) {
     let Some(frame) = call_native(GET_FRAME_COUNT, &[]).map(|c| c[0] as i32) else {
         return;
     };
+    if LAST_FRAME.load(Ordering::Relaxed) == frame {
+        return;
+    }
+    // SAFETY: plain Win32 call without arguments.
+    let thread = unsafe { GetCurrentThreadId() };
     let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(state) = guard.as_mut() else {
         return;
@@ -438,7 +479,11 @@ fn on_hook() {
         return;
     }
     state.last_frame = Some(frame);
+    LAST_FRAME.store(frame, Ordering::Relaxed);
     *state.threads.entry(thread).or_default() += 1;
+    if let Some(n) = state.by_source.get_mut(source) {
+        *n += 1;
+    }
     let start = Instant::now();
     let sample = probe::sample(&mut GameThread);
     let work = start.elapsed();
@@ -447,8 +492,14 @@ fn on_hook() {
         let mut by_thread: Vec<_> = state.threads.drain().collect();
         by_thread.sort_unstable_by_key(|t| std::cmp::Reverse(t.1));
         let script = call_native(GET_ID_OF_THIS_THREAD, &[]).map(|c| c[0] as i32);
+        let sources: Vec<(&str, u32, u32)> = TICK_SOURCES
+            .iter()
+            .zip(std::mem::take(&mut state.by_source))
+            .zip(&CALLS)
+            .map(|(((name, _), ticks), calls)| (*name, ticks, calls.swap(0, Ordering::Relaxed)))
+            .collect();
         log(&format!(
-            "{line}; ticks by os thread {by_thread:?}, script thread now {script:?}"
+            "{line}; ticks by os thread {by_thread:?}, script thread now {script:?}; ticks/calls by source {sources:?}"
         ));
         state.report_due = true;
     }

@@ -210,6 +210,11 @@ fn probe_reads_and_reports_once_a_second() {
     assert!(lines[0].contains("ticks 31.0/s"), "{}", lines[0]);
     assert!(lines[0].contains("frames 30"), "{}", lines[0]);
     assert!(lines[0].contains("moved 3.00 m"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("frame coverage 100.0 % (missed 0)"),
+        "{}",
+        lines[0]
+    );
 
     // Unbound natives: counted, never a panic.
     let mut empty = Probe::default();
@@ -292,4 +297,35 @@ fn write_test_sets_reads_back_and_restores() {
     assert_eq!((game.heading, game.health), (6.0, 120), "restored");
     let now = sample(&mut game).unwrap();
     assert!(test.step(&mut game, now).is_empty(), "runs once");
+}
+
+#[test]
+fn probe_counts_frames_without_a_tick() {
+    let mut game = FakeGame {
+        frame: 0,
+        pos: [0.0; 3],
+    };
+    let mut probe = Probe::default();
+    let mut lines = Vec::new();
+    // 1 s of ticks on every other frame, then a reload (frame counter jumps).
+    for tick in 0..=40u64 {
+        game.frame = if tick < 30 { tick * 2 } else { 100_000 + tick };
+        let now = Duration::from_millis(tick * 1000 / 30);
+        if let Some(line) = probe.record(now, sample(&mut game), Duration::ZERO) {
+            lines.push(line);
+        }
+    }
+    assert!(
+        lines[0].contains("frame coverage 51.7 % (missed 29)"),
+        "{}",
+        lines[0]
+    );
+    // The same frame twice is not a tick of its own.
+    let mut again = Probe::default();
+    let s = sample(&mut game);
+    again.record(Duration::ZERO, s, Duration::ZERO);
+    let line = again
+        .record(Duration::from_secs(1), s, Duration::ZERO)
+        .unwrap();
+    assert!(line.contains("frame coverage 100.0 % (missed 0)"), "{line}");
 }

@@ -18,14 +18,14 @@
 | Zdraví / poškození | ✅ | ✅ | ✅ | `supported` (hodnota), `unavailable` (zdroj poškození) | `GET`/`SET_ENTITY_HEALTH` ověřeno (120 → 90 → zpět); kdo a čím poškodil: natives existují (`HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY`), neověřeno |
 | Inventář / zbraně | ? | ? | ✗ | `unavailable` | 49 natives zbraní/nábojů v tabulce, nic neověřeno |
 | Vznik a zánik entit | ✗ | ✗ | ✗ | `experimental` | žádný `CREATE_PED`; vznik jen asynchronními `VI_CREATE_*_ASYNC`, výsledek drží engine (připnutí přes interní adresy enginu podle ViceHook `docs/SPAWNING.md`), model = MurmurHash3 jména; neověřeno. **Náhrada ověřena:** převzetí existující postavy (`GET_CLOSEST_PED` s výstupním ukazatelem, `SET_ENTITY_AS_MISSION_ENTITY`, blokování událostí, nesmrtelnost, bez ragdollu) a vrácení hře (`SET_PED_AS_NO_LONGER_NEEDED`) |
-| NPC (stav, řízení) | ? | ? | ✗ | `unavailable` | 126 natives `TASK_*` apod., nic neověřeno |
+| NPC (stav, řízení) | ✅ | ✅ | ✗ | `experimental` | `TASK_GO_TO_COORD_ANY_MEANS` (cíl, rychlost 1/2/3 = chůze/běh/sprint) chodí s animací, ověřeno 2026-12-11; `TASK_GO_STRAIGHT_TO_COORD` nespolehlivé (s časovým limitem stojí), `…_RELATIVE_TO_ENTITY` skáče; `GET_CLOSEST_PED` vrací i řidiče – přemístěný mimo auto je neviditelný a pevný → `IS_PED_IN_ANY_VEHICLE` je vyřadí; ostatní `TASK_*` neověřeny |
 | Vozidla | ? | ? | ✗ | `unavailable` | 237 natives, nic neověřeno |
 | Vstup hráče | ? | ? | ✗ | `unavailable` | `IS_CONTROL_PRESSED`, `GET_CONTROL_NORMAL` v tabulce; neověřeno |
 | Události | ✗ | ✗ | ✗ | `unavailable` | jen UI a „shocking“ události; herní události (zásah, smrt) zjišťovat polováním stavu |
 | Čas / tick | ✅ | ? | ✅ | `supported` (čtení) | `GET_GAME_TIMER` (ms), `GET_FRAME_COUNT`; `SET_CLOCK_TIME` neověřen |
 | Perzistence | – | – | – | `unavailable` | hra offline; perzistence jen na straně serveru |
 | Síťový režim hry | ✗ | ✗ | ✗ | `unavailable` | Xbox build bez online; multiplayer jen naším jádrem |
-| **Synchronizace hráčů přes 6M** | ✅ | ✅ | ✅ | `experimental` | prototyp 2026-12-10: `sixm-game` se připojí (QUIC, dev token), posílá `PlayerState` každý snímek, server v režimu `client_movement` ověřuje; robot `sixm-sim follow` zobrazen na převzaté postavě, krouží a sleduje hráče (potvrzeno uživatelem vizuálně); po skoku při načtení 1 odmítnutí, korekce na serverovou pozici, spojení stabilní ~1 min. Chybí: animace chůze (postava se posouvá), natočení ve snapshotu (odhad ze směru pohybu), vozidla |
+| **Synchronizace hráčů přes 6M** | ✅ | ✅ | ✅ | `experimental` | prototyp 2026-12-10: `sixm-game` se připojí (QUIC, dev token), posílá `PlayerState` každý snímek, server v režimu `client_movement` ověřuje; robot `sixm-sim follow` zobrazen na převzaté postavě, krouží a sleduje hráče (potvrzeno uživatelem vizuálně); po skoku při načtení 1 odmítnutí, korekce na serverovou pozici, spojení stabilní ~1 min. Doplněno v Úloze 5: natočení ve snapshotu (v9), chůze herní úlohou (chyba p50 ~1 m, teleport > 3 m). Chybí: vozidla (loutka v autě jen teleportuje), vlastní postavy |
 
 ## Zjištění důležitá pro architekturu
 1. **Fyzika a kolize jsou jen ve hře.** Server nemá mapu, kolize ani terén, takže nemůže pohyb simulovat sám. → rozhodnuto 2026-12-10: klient posílá stav postavy, server ho ověřuje (`ROADMAP › Rozhodnutí: autorita nad pohybem`).

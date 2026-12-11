@@ -61,9 +61,20 @@ pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
 /// `IS_PED_IN_ANY_VEHICLE(e, b, b, b) -> b`.
 pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
 
+/// `TASK_GO_STRAIGHT_TO_COORD(e, f x, f y, f z, f move_blend, a, i timeout,
+/// a, f heading, f slide, i)`; argument meanings beyond the shape are
+/// assumed from the PC game of the series and checked in game (Úloha 5,
+/// krok 2).
+pub const TASK_GO_STRAIGHT_TO_COORD: u64 = 0xB0E1_9074_2894_A84B;
+
+/// `TASK_GO_TO_COORD_ANY_MEANS(e, v, f speed, e, b, h, f)`.
+pub const TASK_GO_TO_COORD_ANY_MEANS: u64 = 0x8705_C177_A43B_B734;
+/// `TASK_GO_STRAIGHT_TO_COORD_RELATIVE_TO_ENTITY(e, e, v, f, i, i)`.
+pub const TASK_GO_STRAIGHT_TO_COORD_RELATIVE_TO_ENTITY: u64 = 0x1FBF_2ED1_9E1C_9F48;
+
 /// Needed for multiplayer (puppets, own correction); without them the
 /// adapter stays a probe.
-pub const SYNC: [(&str, u64); 10] = [
+pub const SYNC: [(&str, u64); 13] = [
     ("GET_CLOSEST_PED", GET_CLOSEST_PED),
     ("SET_ENTITY_AS_MISSION_ENTITY", SET_ENTITY_AS_MISSION_ENTITY),
     ("SET_ENTITY_COORDS_NO_OFFSET", SET_ENTITY_COORDS_NO_OFFSET),
@@ -77,6 +88,12 @@ pub const SYNC: [(&str, u64); 10] = [
     ("SET_PED_AS_NO_LONGER_NEEDED", SET_PED_AS_NO_LONGER_NEEDED),
     ("IS_ENTITY_DEAD", IS_ENTITY_DEAD),
     ("IS_PED_IN_ANY_VEHICLE", IS_PED_IN_ANY_VEHICLE),
+    ("TASK_GO_STRAIGHT_TO_COORD", TASK_GO_STRAIGHT_TO_COORD),
+    ("TASK_GO_TO_COORD_ANY_MEANS", TASK_GO_TO_COORD_ANY_MEANS),
+    (
+        "TASK_GO_STRAIGHT_TO_COORD_RELATIVE_TO_ENTITY",
+        TASK_GO_STRAIGHT_TO_COORD_RELATIVE_TO_ENTITY,
+    ),
 ];
 
 /// Everything the probe binds; all must be found for it to run.

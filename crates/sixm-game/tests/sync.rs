@@ -10,7 +10,7 @@ use sixm_game::config::{MAX_FILE_BYTES, parse};
 use sixm_game::natives;
 use sixm_game::net::{LocalState, RemotePlayer, heading_of, player_state};
 use sixm_game::probe::{Cells, Game, vector_xy_z};
-use sixm_game::puppets::Puppets;
+use sixm_game::puppets::{Motion, PROBE_WINDOW_MS, Puppets, SNAP_M, TaskKind};
 use sixm_proto::PlayerState;
 
 #[test]
@@ -35,6 +35,20 @@ fn settings_are_strict() {
         assert!(parse(bad, base).is_err(), "{bad:?}");
     }
     assert!(parse(&"#".repeat(MAX_FILE_BYTES + 1), base).is_err());
+    assert_eq!(ok.motion, Motion::Task(TaskKind::AnyMeans), "default");
+    let tele = parse(
+        "server = 127.0.0.1:1\ncert = c.pem\npuppet_motion = teleport",
+        base,
+    )
+    .unwrap();
+    assert_eq!(tele.motion, Motion::Teleport);
+    assert!(
+        parse(
+            "server = 127.0.0.1:1\ncert = c.pem\npuppet_motion = fly",
+            base
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -80,8 +94,32 @@ struct World {
     peds: Vec<[u64; 2]>,
     dead: HashSet<[u64; 2]>,
     placed: HashMap<[u64; 2], [f32; 3]>,
+    /// Characters sitting in a vehicle; once asked about, the fake's
+    /// closest-character search moves on to others.
+    drivers: HashSet<[u64; 2]>,
+    asked_drivers: HashSet<[u64; 2]>,
     released: Vec<[u64; 2]>,
     mission: HashSet<[u64; 2]>,
+    /// Running movement task per character: goal and move blend.
+    tasks: HashMap<[u64; 2], ([f32; 3], f32)>,
+    task_count: u32,
+    headings: HashMap<[u64; 2], f32>,
+}
+
+impl World {
+    /// Characters with a task walk towards its goal (1.6 m/s per blend).
+    fn advance(&mut self, dt: f32) {
+        for (ped, (goal, blend)) in &self.tasks {
+            let p = self.placed.entry(*ped).or_insert([0.0; 3]);
+            let d = [goal[0] - p[0], goal[1] - p[1]];
+            let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            let step = (1.6 * blend * dt).min(len);
+            if len > 0.0 {
+                p[0] += d[0] / len * step;
+                p[1] += d[1] / len * step;
+            }
+        }
+    }
 }
 
 impl Game for World {
@@ -94,6 +132,14 @@ impl Game for World {
         match id {
             natives::DOES_ENTITY_EXIST => yes(ped == [1, 0] || self.peds.contains(&ped)),
             natives::IS_ENTITY_DEAD => yes(self.dead.contains(&ped)),
+            natives::IS_PED_IN_ANY_VEHICLE => {
+                assert_eq!(args.len(), 5, "e(2) b b b");
+                let driver = self.drivers.contains(&ped);
+                if driver {
+                    self.asked_drivers.insert(ped);
+                }
+                yes(driver)
+            }
             natives::SET_ENTITY_COORDS_NO_OFFSET => {
                 assert_eq!(args.len(), 8, "e(2) v(2) b b b f");
                 self.placed.insert(ped, vector_xy_z([args[2], args[3]]));
@@ -101,6 +147,40 @@ impl Game for World {
             }
             natives::SET_ENTITY_AS_MISSION_ENTITY => {
                 self.mission.insert(ped);
+                yes(true)
+            }
+            natives::GET_ENTITY_COORDS => {
+                let p = self.placed.get(&ped).copied().unwrap_or([0.0; 3]);
+                let cell =
+                    |lo: f32, hi: f32| u64::from(lo.to_bits()) | (u64::from(hi.to_bits()) << 32);
+                Some([cell(p[0], p[1]), cell(p[2], 0.0), 0, 0])
+            }
+            natives::TASK_GO_STRAIGHT_TO_COORD => {
+                assert_eq!(args.len(), 12, "e(2) f f f f a i a f f i");
+                let f = |i: usize| f32::from_bits(args[i] as u32);
+                self.tasks.insert(ped, ([f(2), f(3), f(4)], f(5)));
+                self.task_count += 1;
+                yes(true)
+            }
+            natives::TASK_GO_TO_COORD_ANY_MEANS => {
+                assert_eq!(args.len(), 10, "e(2) v(2) f e(2) b h f");
+                let goal = vector_xy_z([args[2], args[3]]);
+                self.tasks
+                    .insert(ped, (goal, f32::from_bits(args[4] as u32)));
+                self.task_count += 1;
+                yes(true)
+            }
+            natives::TASK_GO_STRAIGHT_TO_COORD_RELATIVE_TO_ENTITY => {
+                assert_eq!(args.len(), 9, "e(2) e(2) v(2) f i i");
+                self.task_count += 1;
+                yes(true)
+            }
+            natives::CLEAR_PED_TASKS_IMMEDIATELY => {
+                self.tasks.remove(&ped);
+                yes(true)
+            }
+            natives::SET_ENTITY_HEADING => {
+                self.headings.insert(ped, f32::from_bits(args[2] as u32));
                 yes(true)
             }
             _ => yes(true),
@@ -127,7 +207,11 @@ impl Game for World {
                 } else {
                     self.peds
                         .iter()
-                        .find(|p| !self.dead.contains(*p) && !self.mission.contains(*p))
+                        .find(|p| {
+                            !self.dead.contains(*p)
+                                && !self.mission.contains(*p)
+                                && !self.asked_drivers.contains(*p)
+                        })
                         .copied()
                 };
                 Some(match pick {
@@ -159,14 +243,14 @@ fn puppets_follow_remote_players_and_are_given_back() {
         peds: (100..110).map(|i| [i, 0]).collect(),
         ..World::default()
     };
-    let mut p = Puppets::default();
+    let mut p = Puppets::new(Motion::Teleport);
     let players = [remote(7, 5.0), remote(8, -5.0)];
     // First attempt finds the player's own character: never taken.
-    p.update(&mut world, [1, 0], [0.0; 3], &players);
+    p.update(&mut world, [1, 0], [0.0; 3], &players, 0);
     assert!(p.is_empty());
     world.placed.insert([0, 0], [0.0; 3]); // the fake now offers others
     for _ in 0..61 {
-        p.update(&mut world, [1, 0], [0.0; 3], &players);
+        p.update(&mut world, [1, 0], [0.0; 3], &players, 0);
     }
     assert_eq!(p.len(), 2);
     assert!(!world.mission.contains(&[1, 0]), "own character untouched");
@@ -175,14 +259,14 @@ fn puppets_follow_remote_players_and_are_given_back() {
     // A puppet dies: replaced by another character.
     let first = *world.mission.iter().next().unwrap();
     world.dead.insert(first);
-    let update = p.update(&mut world, [1, 0], [0.0; 3], &players);
+    let update = p.update(&mut world, [1, 0], [0.0; 3], &players, 0);
     assert_eq!(update.lost, 1);
     for _ in 0..31 {
-        p.update(&mut world, [1, 0], [0.0; 3], &players);
+        p.update(&mut world, [1, 0], [0.0; 3], &players, 0);
     }
     assert_eq!(p.len(), 2);
     // A player leaves: its character goes back to the game.
-    let update = p.update(&mut world, [1, 0], [0.0; 3], &players[..1]);
+    let update = p.update(&mut world, [1, 0], [0.0; 3], &players[..1], 0);
     assert_eq!((update.released, p.len()), (1, 1));
     assert_eq!(world.released.len(), 1);
     assert_eq!(p.release_all(&mut world), 1);
@@ -204,4 +288,138 @@ fn own_character_goes_back_only_after_a_lasting_disagreement() {
     assert!(p.correct_own(&mut world, [1, 0], [150.0, 0.0, 0.0], server));
     assert_eq!(world.placed[&[1, 0]], [100.0, 0.0, 0.0]);
     assert!(!p.correct_own(&mut world, [1, 0], [150.0, 0.0, 0.0], None));
+}
+
+/// Úloha 5, krok 2: a walking player's puppet follows by movement tasks
+/// (not re-issued every tick), stays close, and stops facing the server's
+/// heading when the player stops.
+#[test]
+fn puppets_walk_after_their_player() {
+    let mut world = World {
+        peds: vec![[100, 0]],
+        ..World::default()
+    };
+    world.placed.insert([0, 0], [0.0; 3]); // the fake offers other characters
+    world.placed.insert([100, 0], [3.0, 0.0, 0.0]); // starts near the player
+    let mut p = Puppets::new(Motion::Task(TaskKind::AnyMeans));
+    let mut errors = Vec::new();
+    for tick in 0..150i32 {
+        let x = 2.0 + 1.5 * tick as f32 / 30.0; // walking 1.5 m/s along x
+        let player = RemotePlayer {
+            key: (7, 1),
+            position: [x, 0.0, 0.0],
+            heading: 4.71,
+        };
+        p.update(&mut world, [1, 0], [0.0; 3], &[player], tick * 33);
+        world.advance(1.0 / 30.0);
+        if tick > 30 {
+            errors.push((world.placed[&[100, 0]][0] - x).abs());
+        }
+    }
+    let stats = p.take_stats();
+    assert!(
+        stats.tasks >= 5 && stats.tasks <= 40,
+        "re-issued, not every tick: {}",
+        stats.tasks
+    );
+    assert_eq!(world.tasks[&[100, 0]].1, 1.0, "walk blend at 1.5 m/s");
+    let worst = errors.iter().copied().fold(0.0f32, f32::max);
+    assert!(worst < 1.0, "puppet keeps up: {worst}");
+    let (_, p99, _) = stats.percentiles().unwrap();
+    assert!(p99 < SNAP_M);
+    // The player stops: the task ends, the puppet faces the server heading.
+    let stop = RemotePlayer {
+        key: (7, 1),
+        position: world.placed[&[100, 0]],
+        heading: 1.25,
+    };
+    for tick in 150..160i32 {
+        p.update(&mut world, [1, 0], [0.0; 3], &[stop], tick * 33);
+    }
+    assert!(!world.tasks.contains_key(&[100, 0]));
+    assert_eq!(world.headings[&[100, 0]], 1.25);
+    // Far off (e.g. the player jumped): put in place, counted as a snap.
+    let far = RemotePlayer {
+        position: [50.0, 0.0, 0.0],
+        ..stop
+    };
+    p.update(&mut world, [1, 0], [0.0; 3], &[far], 160 * 33);
+    assert_eq!(world.placed[&[100, 0]], [50.0, 0.0, 0.0]);
+    assert_eq!(p.take_stats().snaps, 1);
+}
+
+/// The in-game experiment cycles the task kinds and reports which one ran.
+#[test]
+fn probe_cycles_the_task_kinds() {
+    let mut world = World {
+        peds: vec![[100, 0]],
+        ..World::default()
+    };
+    world.placed.insert([0, 0], [0.0; 3]);
+    world.placed.insert([100, 0], [1.0, 0.0, 0.0]);
+    let mut p = Puppets::new(Motion::Probe);
+    let mut kinds = Vec::new();
+    for step in 0..4 * TaskKind::ALL.len() as i32 {
+        let now = step * PROBE_WINDOW_MS / 4;
+        let player = RemotePlayer {
+            key: (7, 1),
+            position: [1.0 + step as f32, 0.0, 0.0],
+            heading: 0.0,
+        };
+        p.update(&mut world, [1, 0], [0.0; 3], &[player], now);
+        let kind = p.take_stats().kind;
+        if kinds.last() != Some(&kind) {
+            kinds.push(kind);
+        }
+    }
+    let expected: Vec<_> = TaskKind::ALL.iter().map(|k| Some(*k)).collect();
+    assert_eq!(kinds, expected);
+    assert!(world.task_count >= 4, "a task in every window");
+}
+
+/// A puppet trailing its walking player runs, then sprints, to catch up.
+#[test]
+fn puppets_run_to_catch_up() {
+    for (behind, blend) in [(0.5f32, 1.0f32), (2.0, 2.0), (2.8, 3.0)] {
+        let mut world = World {
+            peds: vec![[100, 0]],
+            ..World::default()
+        };
+        world.placed.insert([0, 0], [0.0; 3]);
+        world.placed.insert([100, 0], [10.0 - behind, 0.0, 0.0]);
+        let mut p = Puppets::new(Motion::Task(TaskKind::AnyMeans));
+        for tick in 0..3i32 {
+            let player = RemotePlayer {
+                key: (7, 1),
+                position: [10.0 + 0.05 * tick as f32, 0.0, 0.0], // 1.5 m/s
+                heading: 0.0,
+            };
+            p.update(&mut world, [1, 0], [0.0; 3], &[player], tick * 33);
+        }
+        assert_eq!(world.tasks[&[100, 0]].1, blend, "{behind} m behind");
+    }
+}
+
+#[test]
+fn drivers_are_never_taken_as_puppets() {
+    let mut world = World {
+        peds: vec![[100, 0], [101, 0]],
+        drivers: [[100, 0]].into_iter().collect(),
+        ..World::default()
+    };
+    world.placed.insert([0, 0], [0.0; 3]); // the fake offers others
+    let mut p = Puppets::new(Motion::Teleport);
+    for _ in 0..61 {
+        p.update(&mut world, [1, 0], [0.0; 3], &[remote(7, 5.0)], 0);
+    }
+    assert_eq!(p.len(), 1);
+    assert!(
+        world.asked_drivers.contains(&[100, 0]),
+        "the driver was found"
+    );
+    assert!(
+        !world.mission.contains(&[100, 0]),
+        "but left in its vehicle"
+    );
+    assert!(world.mission.contains(&[101, 0]));
 }

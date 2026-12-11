@@ -3,6 +3,7 @@
 
 ## Teď (Úloha 5 = herní klient, kroky v ROADMAP)
 - [ ] Úloha 5 mimo rozsah, později: vozidla (synchronizace aut), vstup (`IS_CONTROL_PRESSED`), vzhled postav, zbraně a poškození
+- [ ] Loutky při rychlém pohybu 3–4 teleporty/s (chyba > 3 m) – volnější práh při běhu, cíl dál dopředu, nebo rychlost úlohy; cíl akceptace p99 < 1 m při chůzi (krok 5)
 - [ ] Korekce vlastní postavy vrací až po ~1 s (30 ticků) – ověřit, zda kratší neruší hru (krok 5)
 - [ ] Pohyb klientem: první stav po připojení umístí postavu volně (spawn určí server v M8); příznak „ve vozidle“ (vyšší limit) server neověří; pohyb pod limity (speedhack, zdi) nepoznáme → statistika M7/M8
 - [ ] Opuštěný pokus o handshake (klient to vzdal, jeho close se ztratil) drží slot do idle timeoutu (10 s) → u plného serveru `ServerFull`. Řešení: převzetí session podle identity hráče (až bude identita) nebo kratší timeout pro neaktivní spojení

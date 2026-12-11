@@ -27,7 +27,7 @@ use crate::natives::{self, GET_FRAME_COUNT, GET_ID_OF_THIS_THREAD, PLAYER_PED_ID
 use crate::net::{self, LocalState, SharedState};
 use crate::pe::{self, HEADER_BYTES, Headers};
 use crate::probe::{self, Cells, Game, Probe, WriteTest};
-use crate::puppets::Puppets;
+use crate::puppets::{Motion, Puppets};
 use crate::scan::scan_natives;
 
 /// Context the game passes to every native handler: argument cells, result
@@ -192,7 +192,10 @@ fn setup() {
         ));
     }
     let _ = HANDLERS.set(handlers);
-    let net = start_network();
+    let (net, motion) = match start_network() {
+        Some((net, motion)) => (Some(net), motion),
+        None => (None, Motion::default()),
+    };
     *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(TickState {
         started: Instant::now(),
         threads: HashMap::new(),
@@ -201,7 +204,7 @@ fn setup() {
         write_test: WriteTest::default(),
         net,
         sync_natives: sync_missing.is_empty(),
-        puppets: Puppets::default(),
+        puppets: Puppets::new(motion),
         last_pos: None,
         corrections: 0,
         report_due: false,
@@ -338,7 +341,7 @@ fn call_handler(addr: usize, args: &[u64]) -> Option<Cells> {
 
 /// Multiplayer if `sixm-game.cfg` is next to the DLL and `SIXM_DEV_TOKEN`
 /// is set (dev builds of the server only); otherwise probe only.
-fn start_network() -> Option<SharedState> {
+fn start_network() -> Option<(SharedState, Motion)> {
     let dir = our_path()?.parent()?.to_path_buf();
     let path = dir.join("sixm-game.cfg");
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -356,8 +359,15 @@ fn start_network() -> Option<SharedState> {
         log("SIXM_DEV_TOKEN not set: no network");
         return None;
     };
-    log(&format!("network: server {}", cfg.server));
-    Some(net::start(cfg, token, |line| log(&format!("net: {line}"))))
+    log(&format!(
+        "network: server {}, puppets {:?}",
+        cfg.server, cfg.motion
+    ));
+    let motion = cfg.motion;
+    Some((
+        net::start(cfg, token, |line| log(&format!("net: {line}"))),
+        motion,
+    ))
 }
 
 struct GameThread;
@@ -498,7 +508,9 @@ fn sync_tick(state: &mut TickState, net: &SharedState, sample: probe::Sample) {
     if !state.sync_natives {
         return;
     }
-    let update = state.puppets.update(game, sample.ped, position, &remote);
+    let update = state
+        .puppets
+        .update(game, sample.ped, position, &remote, sample.timer_ms);
     if update.acquired + update.released + update.lost > 0 {
         log(&format!("puppets: {update:?}, now {}", state.puppets.len()));
     }
@@ -512,6 +524,19 @@ fn sync_tick(state: &mut TickState, net: &SharedState, sample: probe::Sample) {
         ));
     }
     if std::mem::take(&mut state.report_due) {
+        let stats = state.puppets.take_stats();
+        if let Some((p50, p99, max)) = stats.percentiles() {
+            log(&format!(
+                "puppet motion {:?} {:?}: walked {:.2} m, error p50 {p50:.2} m, p99 {p99:.2} m, max {max:.2} m over {} samples; tasks {}, snaps {}; last puppet/goal {:.1?}",
+                state.puppets.motion(),
+                stats.kind,
+                stats.walked,
+                stats.errors.len(),
+                stats.tasks,
+                stats.snaps,
+                stats.last
+            ));
+        }
         log(&format!(
             "net {status:?}: sent {sent}, snapshots {snapshots}, others {}, puppets {}, corrections {}",
             remote.len(),
